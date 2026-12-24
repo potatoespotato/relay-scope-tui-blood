@@ -55,6 +55,25 @@ def keys_and_mouse(folder):
     assert t.ended() == 0 and t.restored()
 
 
+def tree_grows_to_the_end(folder):
+    """Labels come right after the growth, not with the next tick of the clock."""
+    path, db = copy(folder)
+    # Agents that left have no topics: the tree is over after one step of 300 ms.
+    db.execute("UPDATE participants SET state = 'left'")
+    db.execute("INSERT INTO participants (addr, role, board, epic, state, last_seen) VALUES ('orch:1/рост', 'orch', 1, 'рост', 'joined', 0)")
+    db.execute("INSERT INTO participants (addr, role, board, epic, state, last_seen) VALUES ('agent:1/ветка', 'agent', 1, 'рост', 'left', 0)")
+    db.commit()
+    t = Term([BIN], env={"RELAY_DB": path}).run(.5)
+    # Several times: once the clock may tick just in time.
+    for i in range(5):
+        t.send(b"\r", .45)
+        t.find("ветка")
+        t.find("◉ orch/рост")
+        t.send(b"\x1b", .17 + i * .1)
+    t.send(b"q", 0)
+    assert t.ended() == 0
+
+
 def changes(folder):
     """Every commit is seen, a checkpoint does not hide one, an idle base is not read."""
     path, db = copy(folder)
@@ -129,7 +148,7 @@ def one(check):
 if __name__ == "__main__":
     failed = 0
     # One after another: `fork` in threads is not safe.
-    for check in (keys_and_mouse, changes, comes_and_goes, only_watches, refusals):
+    for check in (keys_and_mouse, tree_grows_to_the_end, changes, comes_and_goes, only_watches, refusals):
         name, why = one(check)
         failed += why is not None
         print("ok  " if why is None else "FAIL", name, why or "")
