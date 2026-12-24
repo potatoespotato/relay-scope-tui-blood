@@ -1,0 +1,390 @@
+namespace scope
+
+// ---------- fixture: two epics, an agent that left, an absent one, an open question between agents ----------
+
+fn person(addr: str, epic: Option<str>) -> Participant {
+    Participant { addr: addr.clone(), role: addr.split(":")[0].clone(), board: 1, epic: epic.clone() }
+}
+
+fn event(id: i64, from: str, to: str, kind: str, reply_to: Option<i64>, state: str) -> Event {
+    Event {
+        id, created_at: id * 1000, from: from.clone(), to: .Some(to.clone()), kind: kind.clone(), subject: "тема $id",
+        body: "длинный текст события, который переносится по словам", reference: .None, reply_to, blocking: false,
+        deliveries: [Delivery { recipient: to.clone(), state: state.clone(), held: false }],
+    }
+}
+
+fn sample() -> Snapshot {
+    let lost = person("agent:1/c-2", .Some("api"))
+    lost.absent_since = .Some(1)
+    let gone = person("agent:1/c-3", .Some("api"))
+    gone.left = true
+    let team: Vec<Participant> = [person("orch:1/api", .Some("api")), person("agent:1/c-1", .Some("api")), lost]
+    let all = team.clone()
+    all.push(person("orch:1/ui", .Some("ui")))
+    all.push(person("agent:1/u-1", .Some("ui")))
+    all.push(person("train:1/1", .None))
+    let in_tree = team.clone()
+    in_tree.push(gone)
+    let events: Vec<Event> = []
+    for id in 1i64..60i64 { events.push(event(id, "agent:1/c-1", if id % 2 == 0 { "agent:1/c-2" } else { "orch:1/api" }, "question", .None, "new")) }
+    Snapshot {
+        boards: [Board { id: 1, title: "docs" }], participants: all,
+        blocking: [Blocking { id: 2, created_at: 2000, from: "agent:1/c-1", to: "orch:1/api", subject: "ломать контракт?", held: false }],
+        events,
+        tree: .Some(Tree {
+            key: EpicKey { board: 1, epic: "api" }, people: in_tree,
+            topics: [
+                Topic { event: event(1, "agent:1/c-1", "orch:1/api", "question", .None, "done"), owner: "agent:1/c-1", total: 6 },
+                Topic { event: event(2, "agent:1/c-1", "orch:1/api", "question", .None, "new"), owner: "agent:1/c-1", total: 6 },
+                Topic { event: event(3, "agent:1/c-3", "orch:1/api", "question", .None, "done"), owner: "agent:1/c-3", total: 3 },
+            ],
+            answers: [event(4, "orch:1/api", "agent:1/c-1", "answer", .Some(1), "done")],
+            links: [event(5, "agent:1/c-1", "agent:1/c-2", "question", .None, "new")],
+        }),
+    }
+}
+
+fn a_tree(s: Snapshot) -> Tree { if s.tree is .Some(t) { t.clone() } else { Tree { key: EpicKey { board: 0, epic: "" }, people: [], topics: [], answers: [], links: [] } } }
+
+// ---------- rules ----------
+
+test "the level grows with waiting and loss" {
+    let limits = Limits {}
+    let s = Snapshot {}
+    assert level(s, limits, 0) == 5
+    s.blocking.push(Blocking { id: 7, created_at: 0, from: "agent:1/a", to: "orch:1/api", subject: "s", held: true })
+    assert incidents(s)[0].detail == "HOLD s"
+    assert level(s, limits, 1000) == 4
+    assert level(s, limits, 700_000) == 3
+    s.participants.push(Participant { absent_since: .Some(1), ..person("agent:1/b", .Some("api")) })
+    assert level(s, limits, 700_000) == 2
+    s.participants.push(Participant { absent_since: .Some(1), inbox_new: 1, ..person("orch:1/api", .Some("api")) })
+    assert level(s, limits, 0) == 1
+}
+
+test "names, order and age" {
+    assert short("agent:3/b-64") == "b-64"
+    assert short("train:3/2") == "train/2"
+    assert short("relayd") == "relayd"
+    let people = roster([person("agent:1/b-12", .Some("api")), person("agent:1/b-9", .Some("api")), person("orch:1/api", .Some("api"))])
+    assert people.map({ p => p.addr.clone() }) == ["orch:1/api", "agent:1/b-9", "agent:1/b-12"]
+    assert natural("b-007", "b-7") == .Equal && natural("b-7", "b-7a") == .Less && natural("b-0", "b-1") == .Less
+    assert age(42_000) == "42s" && age(1_085_000) == "18m05" && age(11_100_000) == "3h05"
+}
+
+// ---------- layout ----------
+
+test "mesh stays inside and falls back to a list" {
+    let s = sample()
+    for c in [(90i64, 40i64, false), (40, 60, false), (37, 30, false), (78, 19, false), (50, 9, true), (20, 5, true)] {
+        let area = rect(3, 2, c.0, c.1)
+        let m = mesh(s, area)
+        assert m.list == c.2
+        assert m.groups.len() == 2
+        for p in m.spots { assert area.contains(p.at) }
+    }
+}
+
+test "the tree goes down with shrinking steps" {
+    let s = sample()
+    let nodes = fanout(a_tree(s), s, rect(0, 0, 80, 40))
+    let y: Vec<i64> = [0, 0, 0, 0]
+    for n in nodes { y[n.level] = n.at.y }
+    assert y[1] - y[0] > y[2] - y[1] && y[2] - y[1] > y[3] - y[2] && y[3] < 40
+    for n in nodes { if n.label == "c-3" { assert n.done && n.hidden == 3 } }
+}
+
+test "a question to two is on both branches and its answer on one" {
+    let s = sample()
+    let asked = event(6, "orch:1/api", "agent:1/c-1", "question", .None, "taken")
+    asked.deliveries[0].held = true
+    let tree = a_tree(s)
+    tree.topics = [Topic { event: asked.clone(), owner: "agent:1/c-1", total: 1 }, Topic { event: asked, owner: "agent:1/c-2", total: 1 }]
+    tree.answers = [event(7, "agent:1/c-2", "orch:1/api", "answer", .Some(6), "new")]
+    let nodes = fanout(tree, s, rect(0, 0, 80, 40))
+    let topics = nodes.filter({ n => n.level == 2 })
+    assert topics.len() == 2 && topics[0].held && topics[1].held && topics[0].id != topics[1].id
+    let answers = nodes.filter({ n => n.level == 3 })
+    assert answers.len() == 1
+    assert nodes[answers[0].parent ?? 0].id == "#6 agent:1/c-2"
+}
+
+test "the tree fits any area" {
+    let s = sample()
+    let tree = a_tree(s)
+    for w in 8i64..100i64 {
+        for h in 5i64..30i64 {
+            let area = rect(1, 1, w, h)
+            for n in fanout(tree, s, area) { assert area.contains(n.at) }
+        }
+    }
+}
+
+fn is_square(way: Vec<Cell>) -> bool {
+    for i in 1..way.len() { if gap(way[i].x, way[i - 1].x) + gap(way[i].y, way[i - 1].y) != 1 { return false } }
+    true
+}
+
+test "ways turn at right angles" {
+    assert is_square(branch(at(20, 0), at(5, 10), 4))
+    assert is_square(branch(at(20, 0), at(20, 10), 4))
+    assert is_square(bracket(at(5, 10), at(30, 10), 4, 7))
+    assert is_square(bracket(at(30, 10), at(5, 10), 4, 8))
+    assert glyph(DOWN | LEFT | RIGHT, false) == "┬"
+}
+
+// ---------- drawing ----------
+
+fn sample_app() -> App {
+    let a = App.new(Limits {})
+    a.update(sample(), 0)
+    a
+}
+
+fn screen(mut a: App, w: u64, h: u64, now: i64) -> Vec<str> needs { std.sys.Clock } {
+    let g = terminal.new_grid(w, h)
+    draw(mut g, mut a, now)
+    let out: Vec<str> = []
+    for y in 0..h {
+        let row = ""
+        for x in 0..w {
+            let c = terminal.cell_text(g, x, y)
+            row.push(if c.is_empty() { " " } else { c })
+        }
+        out.push(row)
+    }
+    out
+}
+
+fn has(rows: Vec<str>, what: str) -> bool {
+    for r in rows { if r.contains(what) { return true } }
+    false
+}
+
+test "every size draws both views" {
+    provide { std.sys.Host } {
+        for i in 0u64..23u64 {
+            for k in 0u64..12u64 {
+                let (w, h) = (1 + i * 7, 1 + k * 5)
+                let a = sample_app()
+                let next = sample()
+                next.events.push(event(99, "agent:1/c-1", "agent:1/c-2", "question", .None, "new"))
+                a.update(next, 60_000)
+                assert a.pulses.len() == 1
+                let _ = screen(mut a, w, h, 60_100)
+                a.act(.Open { epic: EpicKey { board: 1, epic: "api" } })
+                for now in [60_200i64, 60_500, 61_000, 63_000] { let _ = screen(mut a, w, h, now) }
+            }
+        }
+    }
+}
+
+test "an opened epic shows the whole tree" {
+    provide { std.sys.Host } {
+        let a = sample_app()
+        assert has(screen(mut a, 140, 40, 60_000), "docs/ui")
+        let action: Option<Action> = .None
+        for h in a.hits { if h.action is .Open { .. } && action.is_none() { action = .Some(h.action.clone()) } }
+        if action is .Some(open) { a.act(open) }
+        let _ = screen(mut a, 140, 40, 60_000)
+        let tree = screen(mut a, 140, 40, 70_000)
+        for what in ["← MESH", "orch/api", "c-1 +4", "c-3 +3", "┏", "┄"] { assert has(tree, what) }
+    }
+}
+
+test "a picked event unfolds and colours are from the palette" {
+    provide { std.sys.Host } {
+        let a = sample_app()
+        a.act(.Event { id: 59 })
+        assert has(screen(mut a, 140, 40, 60_000), "длинный текст")
+        let g = terminal.new_grid(140, 40)
+        draw(mut g, mut a, 60_000)
+        for y in 0u64..40u64 {
+            for x in 0u64..140u64 {
+                let s = terminal.cell_style(g, x, y)
+                assert s.fg is .Default | .Ansi { .. }
+                assert s.bg is .Default
+            }
+        }
+    }
+}
+
+test "log messages are separated by a padded rule" {
+    provide { std.sys.Host } {
+        let a = sample_app()
+        let rows = screen(mut a, 140, 40, 60_000)
+        assert rows[3].contains("тема 59")
+        assert !rows[4].contains("───") && rows[5].contains("│──────") && !rows[6].contains("───")
+        assert rows[8].contains("тема 58")
+    }
+}
+
+test "the log names every addressee and marks hold" {
+    provide { std.sys.Host } {
+        let e = event(1, "orch:1/api", "agent:1/c-1", "question", .None, "taken")
+        e.deliveries[0].held = true
+        e.to = .Some("agent:1/c-1, agent:1/c-2")
+        for room in [40i64, 90] {
+            let all = ""
+            for row in log_rows(e, room, false) { for s in row { all.push(s.text) } }
+            assert all.contains("orch/api>c-1, c-2") && all.contains("HOLD тема 1")
+        }
+    }
+}
+
+test "long words are cut" {
+    assert wrap("ab abcdefgh c", 4) == ["ab", "abcd", "efgh", "c"]
+    assert wrap("a\n\nb", 4) == ["a", "", "b"]
+}
+
+test "control characters do not reach the terminal" {
+    let g = terminal.new_grid(20, 1)
+    write(mut g, rect(0, 0, 20, 1), [span("a\x1b[2Jb\tc", Ink {})], .Left)
+    assert terminal.cell_text(g, 0, 0) == "a" && terminal.cell_text(g, 1, 0) == "[" && terminal.cell_text(g, 4, 0) == "b" && terminal.cell_text(g, 5, 0) == "c"
+}
+
+// ---------- the database ----------
+
+/// The tables of `relayd` without constraints: only the columns a snapshot reads.
+const TABLES: str = "
+    CREATE TABLE boards (id INTEGER PRIMARY KEY, board_id TEXT, title TEXT);
+    CREATE TABLE participants (addr TEXT, role TEXT, board INTEGER, epic TEXT, state TEXT, last_seen INTEGER, absent_since INTEGER);
+    CREATE TABLE events (id INTEGER PRIMARY KEY, created_at INTEGER, channel TEXT, board INTEGER, epic TEXT,
+      from_addr TEXT, to_addr TEXT, kind TEXT, subject TEXT, body TEXT, ref TEXT, reply_to INTEGER, blocking INTEGER);
+    CREATE TABLE deliveries (event_id INTEGER, recipient TEXT, state TEXT, closed_at INTEGER, held_at INTEGER);
+    PRAGMA user_version = 2;"
+
+/// Runs `sql` as another program would.
+fn write_db(path: str, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+fn question(id: i64) -> str {
+    "INSERT INTO events VALUES ($id, 1000, 'epic:1/api', 1, 'api', 'agent:1/c-1', NULL, 'question', 's', 'b', NULL, NULL, 1);
+     INSERT INTO deliveries VALUES ($id, 'orch:1/api', 'new', NULL, NULL), ($id, 'orch:1/ui', 'taken', NULL, NULL);"
+}
+
+fn read(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { NoSignal } {
+    let r = Reader.new(path)
+    r.poll(true, .None)? ?? Snapshot {}
+}
+
+test "an unchanged base is not read again" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("relay.db")?
+        write_db(path, "PRAGMA journal_mode = WAL; $TABLES")?
+        let r = Reader.new(path)
+        // Just written: the first reads do not trust the clock of the files yet.
+        std.sys.Clock.sleep(std.time.millis(150))
+        assert r.poll(false, .None)?.is_some()
+        assert r.poll(false, .None)?.is_none()
+        assert r.poll(true, .None)?.is_some()
+        write_db(path, question(1))?
+        let s = r.poll(false, .None)? ?? Snapshot {}
+        assert s.events.len() == 1
+        // Two writes within one tick would look like one: a fresh file is read again.
+        assert r.poll(false, .None)?.is_some()
+        std.sys.Clock.sleep(std.time.millis(150))
+        assert r.poll(false, .None)?.is_some()
+        assert r.poll(false, .None)?.is_none()
+        // Another epic is a reason to read.
+        assert r.poll(false, .Some(EpicKey { board: 1, epic: "api" }))?.is_some()
+    }
+}
+
+test "a blocking event with two recipients is one row until closed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("relay.db")?
+        write_db(path, "$TABLES ${question(1)}")?
+        assert read(path)?.blocking.len() == 1
+        write_db(path, "UPDATE deliveries SET state = 'done', closed_at = 2000")?
+        let s = read(path)?
+        assert s.blocking.is_empty()
+        assert s.events[0].deliveries.map({ d => d.state.clone() }) == ["done", "done"]
+    }
+}
+
+test "an open blocking event stays beyond the limit" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("relay.db")?
+        let sql = "$TABLES ${question(1)}"
+        for id in 2i64..EVENTS + 51 { sql.push("INSERT INTO events VALUES ($id, 1, 'board:1', 1, NULL, 'orch:1/api', NULL, 'notice', 's', 'b', NULL, NULL, 0);") }
+        write_db(path, sql)?
+        let s = read(path)?
+        assert s.events.len().to_i64() == EVENTS + 1
+        assert s.events[0].id == 1 && s.events[0].deliveries.len() == 2
+    }
+}
+
+fn sent(id: i64, from: str, to: str, kind: str, reply: str) -> str {
+    "INSERT INTO events VALUES ($id, 1, 'epic:1/api', 1, 'api', '$from', $to, '$kind', 's', 'b', NULL, $reply, 0);"
+}
+
+test "the tree has left agents, open topics first and separate agent links" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("relay.db")?
+        let sql = "$TABLES INSERT INTO participants VALUES
+             ('orch:1/api', 'orch', 1, 'api', 'joined', 1, NULL), ('agent:1/a', 'agent', 1, 'api', 'left', 1, NULL),
+             ('agent:1/b', 'agent', 1, 'api', 'joined', 1, NULL), ('agent:1/x', 'agent', 1, 'ui', 'joined', 1, NULL),
+             ('train:1/1', 'train', 1, NULL, 'joined', 1, NULL);"
+        for id in 1i64..7i64 { sql.push(sent(id, "agent:1/a", "NULL", "report", "NULL")) }
+        sql.push(sent(7, "orch:1/api", "'agent:1/a'", "answer", "6"))
+        sql.push(sent(8, "orch:1/api", "'agent:1/b'", "question", "NULL"))
+        sql.push(sent(9, "agent:1/b", "'agent:1/a'", "question", "NULL"))
+        sql.push(sent(10, "orch:1/api", "'agent:1/b, train:1/1'", "question", "NULL"))
+        sql.push(sent(11, "agent:1/b", "'agent:1/a, orch:1/api'", "question", "NULL"))
+        sql.push("INSERT INTO deliveries VALUES (1, 'orch:1/api', 'new', NULL, NULL), (8, 'agent:1/b', 'done', 1, NULL),
+             (9, 'agent:1/a', 'new', NULL, NULL), (10, 'agent:1/b', 'new', NULL, NULL), (10, 'train:1/1', 'taken', NULL, 5),
+             (11, 'agent:1/a', 'new', NULL, NULL), (11, 'orch:1/api', 'new', NULL, NULL);")
+        write_db(path, sql)?
+        let r = Reader.new(path)
+        assert (r.poll(false, .None)? ?? Snapshot {}).tree.is_none()
+        let tree = a_tree(r.poll(false, .Some(EpicKey { board: 1, epic: "api" }))? ?? Snapshot {})
+        assert tree.people.map({ p => "${p.addr} ${p.left}" }) == ["agent:1/a true", "agent:1/b false", "orch:1/api false"]
+        // 10 is on the branch of each addressee; 11 is both a topic for the orchestrator and a link.
+        assert tree.topics.map({ t => "${t.event.id} ${t.owner} ${t.total}" }) == [
+            "1 agent:1/a 6", "4 agent:1/a 6", "5 agent:1/a 6", "6 agent:1/a 6",
+            "8 agent:1/b 3", "10 agent:1/b 3", "10 train:1/1 1", "11 agent:1/b 3"]
+        assert tree.answers.map({ e => e.id }) == [7]
+        assert tree.links.map({ e => e.id }) == [9, 11]
+    }
+}
+
+test "a blocking event is held when every open recipient holds it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("relay.db")?
+        write_db(path, "$TABLES ${question(1)} UPDATE deliveries SET held_at = 5 WHERE recipient = 'orch:1/ui'")?
+        let s = read(path)?
+        assert !s.blocking[0].held && s.events[0].deliveries.map({ d => d.held }) == [false, true]
+        write_db(path, "UPDATE deliveries SET state = 'done' WHERE recipient = 'orch:1/api'")?
+        assert read(path)?.blocking[0].held
+    }
+}
+
+fn trouble(path: str) -> str needs { std.sys.Fs, std.sys.Clock } { match try read(path) { .Ok(_) => "", .Err(e) => e.message } }
+
+test "a missing base, then a created one, then an unknown schema" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("relay.db")?
+        assert trouble(path) == "нет базы $path"
+        write_db(path, TABLES)?
+        assert trouble(path) == ""
+        write_db(path, "PRAGMA user_version = 3")?
+        assert trouble(path) == "схема базы 3, relay-scope понимает 2"
+    }
+}

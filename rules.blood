@@ -1,0 +1,168 @@
+namespace scope
+
+// What to conclude from a snapshot. The window keeps the same rules in `src/lib/situation.ts` of
+// `relay-scope`: change them together.
+
+@derive(Copy, Eq)
+pub enum Tone { Muted, Blue, Green, Amber, Red }
+
+pub struct Incident {
+    pub tone: Tone,
+    pub title: str,
+    pub detail: str,
+    pub since: i64,
+    pub event: Option<i64>,
+    pub person: Option<str>,
+}
+
+pub fn level_word(level: u64) -> str {
+    match level { 1 => "CRITICAL", 2 => "SEVERE", 3 => "ELEVATED", 4 => "GUARDED", _ => "NOMINAL" }
+}
+
+/// From 5 (quiet) to 1. A `blocking` older than a third of W is no ordinary wait any more.
+pub fn level(s: Snapshot, limits: Limits, now: i64) -> u64 {
+    let oldest: i64 = 0
+    for b in s.blocking { oldest = std.num.max(oldest, now - b.created_at) }
+    let absent = false
+    for p in s.participants {
+        if p.absent_since.is_none() { continue }
+        if p.role == "orch" && p.inbox_new > 0 { return 1 }
+        absent = true
+    }
+    let late = oldest > limits.answer_ms / 3
+    if oldest > limits.answer_ms || (late && absent) { 2 }
+    else if late || absent { 3 }
+    else if s.blocking.is_empty() { 5 }
+    else { 4 }
+}
+
+/// `agent:3/b-64` → `b-64`, `train:3/2` → `train/2`.
+pub fn short(addr: str) -> str {
+    // Lock events come from the daemon itself, without a board or a name.
+    let colon = addr.find(":") ?? return addr.clone()
+    let role = addr[0..colon]
+    let rest = addr[colon + 1..addr.len()]
+    let name = match try rest.find("/") { .Ok(at) => rest[at + 1..rest.len()].clone(), .Err(_) => rest.clone() }
+    if role == "agent" { name } else { "$role/$name" }
+}
+
+/// Oldest first: they have been waited for the longest.
+pub fn incidents(s: Snapshot) -> Vec<Incident> {
+    let out: Vec<Incident> = []
+    for b in s.blocking {
+        out.push(Incident {
+            tone: .Amber, title: "#${b.id} ${short(b.from)} > ${short(b.to)}",
+            detail: if b.held { "HOLD ${b.subject}" } else { b.subject.clone() },
+            since: b.created_at, event: .Some(b.id), person: .None,
+        })
+    }
+    for p in s.participants {
+        if p.absent_since.is_none() { continue }
+        out.push(Incident {
+            tone: .Red, title: "${short(p.addr)} NO CONTACT", detail: "входящих ${inbox(p)}",
+            since: p.last_seen, event: .None, person: .Some(p.addr.clone()),
+        })
+    }
+    out.sort_by({ a, b => a.since.cmp(b.since) })
+    out
+}
+
+pub fn inbox(p: Participant) -> i64 { p.inbox_new + p.inbox_taken }
+
+/// Participants by epic, the orchestrator first, numbers as numbers.
+pub fn roster(people: Vec<Participant>) -> Vec<Participant> {
+    let out = people.clone()
+    out.sort_by({ a, b => by_place(a, b) })
+    out
+}
+
+priv fn by_place(a: Participant, b: Participant) -> std.Ordering {
+    if a.board != b.board { return a.board.cmp(b.board) }
+    match (a.epic, b.epic) {
+        (.Some(x), .Some(y)) => if x != y { return x.cmp(y) },
+        (.None, .Some(_)) => return .Less,
+        (.Some(_), .None) => return .Greater,
+        (.None, .None) => {},
+    }
+    let (first, second) = (a.role == "orch", b.role == "orch")
+    if first != second { return if first { .Less } else { .Greater } }
+    natural(a.addr, b.addr)
+}
+
+/// `b-9` before `b-12`.
+pub fn natural(a: str, b: str) -> std.Ordering {
+    let (i, j): (u64, u64) = (0, 0)
+    loop {
+        let (x, y) = (digits_end(a, i), digits_end(b, j))
+        if x > i && y > j {
+            while i + 1 < x && a.byte(i) == 48 { i += 1 }
+            while j + 1 < y && b.byte(j) == 48 { j += 1 }
+            if x - i != y - j { return (x - i).cmp(y - j) }
+            let order = a[i..x].cmp(b[j..y])
+            if order != .Equal { return order }
+            i = x
+            j = y
+            continue
+        }
+        if i >= a.len() || j >= b.len() { return (a.len() - i).cmp(b.len() - j) }
+        // The order of UTF-8 bytes is the order of characters.
+        if a.byte(i) != b.byte(j) { return a.byte(i).cmp(b.byte(j)) }
+        i += 1
+        j += 1
+    }
+}
+
+priv fn digits_end(s: str, from: u64) -> u64 {
+    let end = from
+    while end < s.len() && s.byte(end) >= 48 && s.byte(end) <= 57 { end += 1 }
+    end
+}
+
+pub fn is_pending(d: Delivery) -> bool { d.state == "new" || d.state == "taken" }
+
+pub fn is_open(e: Event) -> bool {
+    for d in e.deliveries { if is_pending(d) { return true } }
+    false
+}
+
+/// Put off: nobody can answer without the user.
+pub fn is_held(e: Event) -> bool {
+    let open = false
+    for d in e.deliveries {
+        if !is_pending(d) { continue }
+        if !d.held { return false }
+        open = true
+    }
+    open
+}
+
+/// To whom: names when they were named, a number for a channel. Empty: to nobody.
+pub fn addressees(e: Event) -> str {
+    if e.deliveries.is_empty() { return "" }
+    if e.to is .Some(to) { return std.text.join(to.split(", ").map({ a => short(a) }), ", ") }
+    if e.deliveries.len() == 1 { short(e.deliveries[0].recipient) } else { "ALL ${e.deliveries.len()}" }
+}
+
+pub fn event_tone(e: Event) -> Tone {
+    if e.blocking { return .Amber }
+    if e.kind == "answer" || e.kind == "decision" { .Green }
+    else if e.kind == "lock" { .Red }
+    else if e.kind == "presence" { .Muted }
+    else { .Blue }
+}
+
+pub fn person_tone(p: Participant, s: Snapshot) -> Tone {
+    if p.absent_since.is_some() { return .Red }
+    for b in s.blocking { if b.from == p.addr { return .Amber } }
+    if inbox(p) > 0 { .Blue } else { .Green }
+}
+
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `42s`, `18m05`, `3h05`.
+pub fn age(ms: i64) -> str {
+    let s = std.num.max(ms / 1000, 0)
+    if s < 60 { "${s}s" }
+    else if s < 3600 { "${s / 60}m${two(s % 60)}" }
+    else { "${s / 3600}h${two(s / 60 % 60)}" }
+}

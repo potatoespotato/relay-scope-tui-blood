@@ -1,0 +1,442 @@
+namespace scope
+
+// What stands where, in cells. Pure functions of a snapshot and a size.
+
+@derive(Copy, Eq)
+pub struct Rect { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
+
+pub fn rect(x: i64, y: i64, w: i64, h: i64) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(r: Rect) -> i64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> i64 { r.y + r.h }
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+pub fn Rect.contains(r: Rect, c: Cell) -> bool { c.x >= r.x && c.x < r.right() && c.y >= r.y && c.y < r.bottom() }
+/// Without the frame.
+pub fn Rect.inner(r: Rect) -> Rect { rect(r.x + 1, r.y + 1, std.num.max(r.w - 2, 0), std.num.max(r.h - 2, 0)) }
+
+pub fn Rect.intersection(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (std.num.max(a.x, b.x), std.num.max(a.y, b.y))
+    rect(x, y, std.num.max(std.num.min(a.right(), b.right()) - x, 0), std.num.max(std.num.min(a.bottom(), b.bottom()) - y, 0))
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    rect(x, y, std.num.max(a.right(), b.right()) - x, std.num.max(a.bottom(), b.bottom()) - y)
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Cell { pub x: i64, pub y: i64 }
+
+pub fn at(x: i64, y: i64) -> Cell { Cell { x, y } }
+
+/// Rounds a number that is not negative, half up.
+pub fn round(x: f64) -> i64 { (x + 0.5).to_i64() }
+
+priv fn gap(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+/// `a - b`, never below zero.
+priv fn less(a: i64, b: i64) -> i64 { std.num.max(a - b, 0) }
+priv fn div_up(a: i64, b: i64) -> i64 { (a + b - 1) / b }
+
+/// Characters, as many as cells for the names here.
+pub fn width(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() { if (s.byte(i) & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+// ---------- MESH ----------
+
+pub struct Group {
+    /// `None`: cards without an epic, they have no tree.
+    pub epic: Option<EpicKey>,
+    pub name: str,
+    pub area: Rect,
+    pub tone: Tone,
+}
+
+pub struct Spot {
+    pub addr: str,
+    pub role: str,
+    pub at: Cell,
+    pub text: str,
+    /// Left end of the label.
+    pub text_at: Cell,
+    pub tone: Tone,
+}
+
+pub struct Mesh {
+    pub groups: Vec<Group> = [],
+    pub spots: Vec<Spot> = [],
+    /// Too tight: participants go as a list, without lines.
+    pub list: bool = false,
+}
+
+/// Epics in the order of the screen: the arrows go through them.
+pub fn epics(s: Snapshot) -> Vec<EpicKey> {
+    let found: Vec<EpicKey> = []
+    for p in roster(s.participants) {
+        if p.role == "train" { continue }
+        let .Some(epic) = p.epic else { continue }
+        let key = EpicKey { board: p.board, epic: epic.clone() }
+        if !found.contains(key) { found.push(key) }
+    }
+    found
+}
+
+pub fn epic_name(s: Snapshot, board: i64, epic: Option<str>) -> str {
+    let title = "$board"
+    for b in s.boards {
+        if b.id == board {
+            title = b.title.clone()
+            break
+        }
+    }
+    match epic { .Some(name) => "$title/$name", .None => "$title/NO EPIC" }
+}
+
+priv fn label(p: Participant) -> str {
+    let n = inbox(p)
+    if n == 0 { short(p.addr) } else { "${short(p.addr)} $n" }
+}
+
+/// Participants of one epic of one board.
+priv struct Team { board: i64, epic: Option<str>, members: Vec<Participant> }
+
+priv fn teams(people: Vec<Participant>) -> Vec<Team> {
+    let out: Vec<Team> = []
+    // The roster keeps a team together.
+    for p in people {
+        let n = out.len()
+        if n > 0 && out[n - 1].board == p.board && out[n - 1].epic == p.epic {
+            out[n - 1].members.push(p.clone())
+        } else {
+            out.push(Team { board: p.board, epic: p.epic.clone(), members: [p.clone()] })
+        }
+    }
+    out
+}
+
+/// `total` cells over `area` in rows of `cols`; the last row is stretched.
+priv fn split(area: Rect, height: i64, total: i64, cols: i64) -> Vec<Rect> {
+    let rows = std.num.max(div_up(total, cols), 1)
+    let out: Vec<Rect> = []
+    for i in 0..total {
+        let row = i / cols
+        let in_row = if row == rows - 1 { total - cols * row } else { cols }
+        let (w, h) = (area.w / in_row, height / rows)
+        out.push(rect(area.x + w * (i % cols), area.y + h * row, w, h))
+    }
+    out
+}
+
+/// A circle in every cell, or `None` when one does not fit.
+priv fn rings(s: Snapshot, rects: Vec<Rect>, all: Vec<Team>) -> Option<Vec<Spot>> {
+    let out: Vec<Spot> = []
+    for i in 0..rects.len() {
+        let .Some(spots) = ring(s, rects[i], all[i].members) else { return .None }
+        for p in spots { out.push(p.clone()) }
+    }
+    .Some(out)
+}
+
+/// How even a grid of `cols` is. A cell is twice as tall as wide: both sides in one measure.
+priv fn fit(area: Rect, height: i64, total: i64, cols: i64) -> i64 {
+    std.num.min(area.w / cols, 2 * (height / div_up(total, cols)))
+}
+
+pub fn mesh(s: Snapshot, area: Rect) -> Mesh {
+    let out = Mesh {}
+    if area.w < 4 || area.h < 3 { return out }
+    let people = roster(s.participants)
+    let trains = people.filter({ p => p.role == "train" })
+    let all = teams(people.filter({ p => p.role != "train" }))
+    let height = if trains.is_empty() { area.h } else { area.h - 1 }
+    let total = all.len().to_i64()
+    // The evenest grid the circles fit in; without one, the evenest grid with lists. All groups
+    // look alike: a mix of circles and lists would read as a difference in meaning.
+    let grids: Vec<i64> = []
+    for c in 1..total + 1 { grids.push(c) }
+    grids.sort_by({ a, b => fit(area, height, total, b).cmp(fit(area, height, total, a)) })
+    let cols: i64 = if grids.is_empty() { 1 } else { grids[0] }
+    let circles: Option<Vec<Spot>> = .None
+    for c in grids {
+        circles = rings(s, split(area, height, total, c), all)
+        if circles.is_some() {
+            cols = c
+            break
+        }
+    }
+    let rects = split(area, height, total, cols)
+    for i in 0..rects.len() {
+        let t = all[i]
+        let worst = Tone.Muted
+        for p in t.members {
+            let tone = person_tone(p, s)
+            if tone == .Red || (tone == .Amber && worst == .Muted) { worst = tone }
+        }
+        let key: Option<EpicKey> = match t.epic { .Some(e) => .Some(EpicKey { board: t.board, epic: e.clone() }), .None => .None }
+        out.groups.push(Group { epic: key, name: epic_name(s, t.board, t.epic), area: rects[i], tone: worst })
+    }
+    if circles is .Some(spots) {
+        out.spots = spots.clone()
+    } else {
+        out.list = true
+        for i in 0..rects.len() {
+            for p in listed(s, rects[i], all[i].members) { out.spots.push(p.clone()) }
+        }
+    }
+    let slot = area.w / std.num.max(trains.len().to_i64(), 1)
+    let y = area.bottom() - 1
+    for i in 0..trains.len() {
+        let x = area.x + slot * i.to_i64() + less(slot, width(label(trains[i])) + 2) / 2
+        out.spots.push(spot(s, trains[i], at(x, y), at(x + 2, y)))
+    }
+    out
+}
+
+priv fn spot(s: Snapshot, p: Participant, place: Cell, text_at: Cell) -> Spot {
+    Spot { addr: p.addr.clone(), role: p.role.clone(), at: place, text: label(p), text_at, tone: person_tone(p, s) }
+}
+
+/// The orchestrator in the middle, agents at the sides. `None`: they do not fit.
+priv fn ring(s: Snapshot, r: Rect, members: Vec<Participant>) -> Option<Vec<Spot>> {
+    let agents = members.filter({ p => p.role != "orch" })
+    let n = agents.len().to_i64()
+    let widest: i64 = 0
+    for p in members { widest = std.num.max(widest, width(label(p))) }
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2)
+    let (on_left, on_right) = (div_up(n, 2), n / 2)
+    let inner = r.h - 2
+    let reach = r.w / 2 - (widest + 3)
+    if inner < 3 || reach < widest / 2 + 2 || inner < on_left { return .None }
+    let out: Vec<Spot> = []
+    for k in 0..agents.len() {
+        let i = k.to_i64()
+        let p = agents[k]
+        let right = i % 2 == 1
+        let side = if right { on_right } else { on_left }
+        let y = r.y + 1 + inner * (2 * (i / 2) + 1) / (2 * side)
+        // The outer ones closer to the middle: a circle, not two columns.
+        let off = gap(y, cy).to_f64() / inner.to_f64()
+        let dx = round(reach.to_f64() * (1.0 - off * off))
+        let x = if right { cx + dx } else { cx - dx }
+        out.push(spot(s, p, at(x, y), at(if right { x + 2 } else { x - 1 - width(label(p)) }, y)))
+    }
+    for p in members {
+        if p.role == "orch" {
+            out.push(spot(s, p, at(cx, cy), at(cx - width(label(p)) / 2, cy + 1)))
+            break
+        }
+    }
+    .Some(out)
+}
+
+priv fn listed(s: Snapshot, r: Rect, members: Vec<Participant>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let start = r.x + 1
+    let x = start
+    let y = r.y + 1
+    for p in members {
+        let step = width(label(p)) + 4
+        if x > start && x + step > r.right() {
+            x = start
+            y += 1
+        }
+        if y + 1 >= r.bottom() { break }
+        out.push(spot(s, p, at(x, y), at(x + 2, y)))
+        x += step
+    }
+    out
+}
+
+/// Cells of a segment: a pulse of MESH flies over them.
+pub fn line(a: Cell, b: Cell) -> Vec<Cell> {
+    let steps = std.num.max(std.num.max(gap(a.x, b.x), gap(a.y, b.y)), 1)
+    let out: Vec<Cell> = []
+    for i in 0..steps + 1 { out.push(at(between(a.x, b.x, i, steps), between(a.y, b.y, i, steps))) }
+    out
+}
+
+priv fn between(p: i64, q: i64, i: i64, steps: i64) -> i64 {
+    round(p.to_f64() + (q.to_f64() - p.to_f64()) * i.to_f64() / steps.to_f64())
+}
+
+// ---------- FANOUT ----------
+
+pub struct Node {
+    pub id: str,
+    pub parent: Option<u64> = .None,
+    pub level: u64,
+    pub at: Cell,
+    /// The horizontal the branch comes to the node by.
+    pub bus: i64,
+    pub tone: Tone,
+    pub done: bool = false,
+    pub waiting: bool = false,
+    /// Put off until the user answers.
+    pub held: bool = false,
+    pub lost: bool = false,
+    pub label: str = "",
+    /// Folded topics.
+    pub hidden: i64 = 0,
+    /// Decisions the participant has not closed yet.
+    pub decisions: i64 = 0,
+    /// Width of the place for the label.
+    pub room: i64 = 1,
+    pub addr: Option<str> = .None,
+    pub event: Option<i64> = .None,
+}
+
+priv struct Branch { person: Participant, topics: Vec<Topic>, total: i64 }
+
+/// The width at which neither the label nor the topics stick together.
+priv fn Branch.need(b: Branch, cap: i64) -> i64 {
+    std.num.max(2 * std.num.min(b.topics.len().to_i64(), cap) + 1, width(short(b.person.addr)) + 4)
+}
+
+const MAX_TOPICS: i64 = 4
+
+priv fn sum(branches: Vec<Branch>, cap: i64) -> i64 {
+    let n: i64 = 0
+    for b in branches { n += b.need(cap) }
+    n
+}
+
+pub fn fanout(tree: Tree, s: Snapshot, area: Rect) -> Vec<Node> {
+    if area.w < 8 || area.h < 5 { return [] }
+    let deepest: u64 = if area.h < 7 { 1 } else if area.h < 9 { 2 } else { 3 }
+    // The spare height is shared 5:3:2, branches get shorter towards the bottom.
+    let taken: i64 = if deepest == 1 { 5 } else if deepest == 2 { 7 } else { 9 }
+    let spare = area.h - taken
+    let y1 = area.y + 3 + spare / 2
+    let y2 = y1 + 3 + spare * 3 / 10
+    let y3 = y2 + 2 + spare / 5
+    let (bus1, bus2, bus3) = (area.y + (y1 - area.y) / 2, (y1 + 1 + y2) / 2, y2 + 1)
+
+    let orch: Option<Participant> = .None
+    let branches: Vec<Branch> = []
+    for p in roster(tree.people) {
+        if p.role == "orch" {
+            if orch.is_none() { orch = .Some(p.clone()) }
+            continue
+        }
+        let own = tree.topics.filter({ t => t.owner == p.addr })
+        let total: i64 = if own.is_empty() { 0 } else { own[0].total }
+        if p.left || deepest < 2 { own = [] }
+        branches.push(Branch { person: p.clone(), topics: own, total })
+    }
+    let cap = MAX_TOPICS
+    while cap > 1 && sum(branches, cap) > area.w { cap -= 1 }
+    let needed = std.num.max(sum(branches, cap), 1)
+
+    let middle = at(area.x + area.w / 2, area.y)
+    let nodes: Vec<Node> = []
+    if orch is .Some(p) {
+        nodes.push(Node {
+            id: p.addr.clone(), level: 0, at: middle, bus: area.y, tone: person_tone(p, s), done: p.left,
+            lost: p.absent_since.is_some(), label: label(p), room: area.w / 2, addr: .Some(p.addr.clone()),
+        })
+    } else {
+        nodes.push(Node { id: "root", level: 0, at: middle, bus: area.y, tone: .Muted, done: true, label: "NO ORCHESTRATOR", room: area.w / 2 })
+    }
+    let used: i64 = 0
+    for b in branches {
+        let p = b.person
+        let left = area.x + used * area.w / needed
+        used += b.need(cap)
+        let room = area.x + used * area.w / needed - left
+        let x = std.num.min(left + room / 2, area.right() - 1)
+        // Open and fresh ones stay first when there is less room.
+        let by_need = b.topics.clone()
+        by_need.sort_by({ c, d => by_urgency(c.event, d.event) })
+        let shown = by_need.slice(0, std.num.min(by_need.len(), cap.to_u64()))
+        shown.sort_by({ c, d => c.event.id.cmp(d.event.id) })
+        let agent = nodes.len()
+        let count = shown.len().to_i64()
+        let waits = false
+        for e in s.blocking { if e.from == p.addr { waits = true } }
+        nodes.push(Node {
+            id: p.addr.clone(), parent: .Some(0), level: 1, at: at(x, y1), bus: bus1,
+            tone: if p.left { .Green } else { person_tone(p, s) },
+            done: p.left, waiting: !p.left && waits, lost: !p.left && p.absent_since.is_some(),
+            label: short(p.addr), hidden: b.total - count, decisions: if p.left { 0 } else { p.decisions },
+            room, addr: .Some(p.addr.clone()),
+        })
+        let n = std.num.max(count, 1)
+        let step = std.num.clamp(less(room, 2) / n, 1, 8)
+        let first = x - std.num.min(step * (n - 1) / 2, x - left)
+        for i in 0..shown.len() {
+            let t = shown[i]
+            let tx = std.num.min(first + step * i.to_i64(), area.right() - 1)
+            let open = is_open(t.event)
+            let topic = nodes.len()
+            // A question to several stands on the branch of each.
+            nodes.push(Node {
+                id: "#${t.event.id} ${t.owner}", parent: .Some(agent), level: 2, at: at(tx, y2), bus: bus2,
+                tone: if open { .Amber } else { .Green }, done: !open, waiting: open, held: is_held(t.event), event: .Some(t.event.id),
+            })
+            if deepest < 3 { continue }
+            // Several answers to a topic are one node: the open one, else the last. The answer to a
+            // question to several is on the branch of whoever answered.
+            let answers = tree.answers.filter({ a => a.reply_to == .Some(t.event.id) && (t.event.from == t.owner || a.from == t.owner) })
+            if answers.is_empty() { continue }
+            answers.sort_by({ c, d => by_urgency(c, d) })
+            let a = answers[0]
+            let fresh = is_open(a)
+            nodes.push(Node {
+                id: "#${a.id}", parent: .Some(topic), level: 3, at: at(tx, y3), bus: bus3,
+                tone: if fresh { .Blue } else { .Green }, done: !fresh, event: .Some(a.id),
+            })
+        }
+    }
+    nodes
+}
+
+/// Open ones first, then the latest.
+priv fn by_urgency(a: Event, b: Event) -> std.Ordering {
+    let (x, y) = (is_open(a), is_open(b))
+    if x != y { return if x { .Less } else { .Greater } }
+    b.id.cmp(a.id)
+}
+
+/// Cells of a broken line through the corners.
+priv fn through(corners: Vec<Cell>) -> Vec<Cell> {
+    let out: Vec<Cell> = [corners[0]]
+    for i in 1..corners.len() {
+        if corners[i] == corners[i - 1] { continue }
+        let part = line(corners[i - 1], corners[i])
+        for k in 1..part.len() { out.push(part[k]) }
+    }
+    out
+}
+
+/// A branch: down, along the shared bus, down to the node.
+pub fn branch(from: Cell, to: Cell, bus: i64) -> Vec<Cell> { through([from, at(from.x, bus), at(to.x, bus), to]) }
+
+/// A bracket between agents: between the bus and the nodes, it leaves a node sideways.
+pub fn bracket(from: Cell, to: Cell, bus: i64, lane: i64) -> Vec<Cell> {
+    let lanes = std.num.clamp(from.y - bus - 1, 1, 3)
+    let y = less(from.y, 1 + lane % lanes)
+    let right = from.x < to.x
+    let a = if right { from.x + 1 } else { less(from.x, 1) }
+    let b = if right { less(to.x, 1) } else { to.x + 1 }
+    through([at(a, from.y), at(a, y), at(b, y), at(b, to.y)])
+}
+
+// ---------- lines ----------
+
+const UP: u8 = 1
+const DOWN: u8 = 2
+const LEFT: u8 = 4
+const RIGHT: u8 = 8
+
+pub fn toward(a: Cell, b: Cell) -> u8 {
+    if b.y < a.y { UP } else if b.y > a.y { DOWN } else if b.x < a.x { LEFT } else if b.x > a.x { RIGHT } else { 0 }
+}
+
+const LIGHT: [str; 16] = [" ", "│", "│", "│", "─", "┘", "┐", "┤", "─", "└", "┌", "├", "─", "┴", "┬", "┼"]
+const HEAVY: [str; 16] = [" ", "┃", "┃", "┃", "━", "┛", "┓", "┫", "━", "┗", "┏", "┣", "━", "┻", "┳", "╋"]
+
+pub fn glyph(mask: u8, heavy: bool) -> str {
+    let i = (mask & 15).to_u64()
+    if heavy { HEAVY[i].clone() } else { LIGHT[i].clone() }
+}

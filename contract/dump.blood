@@ -1,0 +1,76 @@
+namespace scope.dump
+
+// Test program: plays a script of actions and prints every drawn cell, to compare with the Rust
+// version. Never installed.
+
+priv fn colour(c: terminal.Color) -> str { match c { .Ansi { idx } => "$idx", .Default => "-", _ => "?" } }
+
+priv fn dump(g: terminal.Grid, mut out: str) {
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            let raw = terminal.cell_text(g, x, y)
+            let text = if raw.is_empty() { " " } else { raw }
+            let s = terminal.cell_style(g, x, y)
+            let bits: u64 = 0
+            if terminal.attr_has(s.attr, terminal.ATTR_BOLD) { bits += 1 }
+            if terminal.attr_has(s.attr, terminal.ATTR_DIM) { bits += 2 }
+            if terminal.attr_has(s.attr, terminal.ATTR_REVERSE) { bits += 4 }
+            // The ink of a blank cell cannot be seen.
+            if text == " " && bits < 4 { out.push(" ;") } else { out.push("$text${colour(s.fg)}/$bits;") }
+        }
+        out.push("\n")
+    }
+}
+
+priv fn key(name: str) -> u32 {
+    match name {
+        "left" => terminal.KEY_LEFT, "right" => terminal.KEY_RIGHT, "enter" => terminal.KEY_ENTER, "esc" => terminal.KEY_ESCAPE,
+        "down" => terminal.KEY_DOWN, "up" => terminal.KEY_UP, "pgdn" => terminal.KEY_PAGE_DOWN, "pgup" => terminal.KEY_PAGE_UP,
+        "home" => terminal.KEY_HOME, _ => name.byte(0).to_u32(),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let a = scope.App.new(scope.Limits {})
+        let r = scope.Reader.new("")
+        let g = terminal.new_grid(80, 24)
+        let now: i64 = 0
+        for row in (std.sys.Fs.read_text(args[0]) ?? "").lines() {
+            let w = row.split(" ")
+            let n = if w.len() > 1 { std.num.parse_i64(w[1]) ?? 0 } else { 0 }
+            let m = if w.len() > 2 { std.num.parse_i64(w[2]) ?? 0 } else { 0 }
+            match w[0] {
+                "db" => r = scope.Reader.new(w[1]),
+                "size" => g = terminal.new_grid(n.to_u64(), m.to_u64()),
+                "now" => now = n,
+                "poll" => {
+                    match move try r.poll(true, a.epic) {
+                        .Ok(.Some(s)) => a.update(move s, now),
+                        .Ok(.None) => {},
+                        .Err(e) => a.error = .Some(e.message),
+                    }
+                },
+                "open" => a.act(.Open { epic: scope.EpicKey { board: n, epic: w[2].clone() } }),
+                "person" => a.act(.Person { addr: w[1].clone() }),
+                "event" => a.act(.Event { id: n }),
+                "key" => { let _ = a.input(.Key { code: key(w[1]), mods: 0, kind: terminal.KEY_PRESS }) },
+                "wheel" => { let _ = a.input(.Mouse { kind: if n > 0 { terminal.MOUSE_SCROLL_DOWN } else { terminal.MOUSE_SCROLL_UP }, button: 0, col: 0, row: 0, mods: 0 }) },
+                "click" => { let _ = a.input(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: n.to_u32(), row: m.to_u32(), mods: 0 }) },
+                "draw" => {
+                    terminal.clear(mut g)
+                    scope.draw(mut g, mut a, now)
+                    let out = "FRAME ${g.cols}x${g.rows} now=$now\n"
+                    dump(g, mut out)
+                    let _ = try std.sys.Stdio.write_out(out)
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("unknown: $row")
+                    return 2
+                },
+            }
+        }
+        0
+    }
+}

@@ -1,0 +1,222 @@
+namespace scope
+
+// The state of the screen and what input does to it. Drawing is in `draw.blood`.
+
+/// A pulse: an event on its way from the sender to a recipient.
+pub struct Pulse {
+    pub from: str,
+    pub to: str,
+    /// A question and its answer go by one lane.
+    pub lane: i64,
+    pub tone: Tone,
+    pub start: i64,
+}
+
+/// No pulse lives longer: the flight and the flash at the recipient are shorter.
+pub const PULSE_MS: i64 = 1800
+/// A branch grows this long.
+pub const GROW_MS: i64 = 300
+
+pub enum Action { Open { epic: EpicKey }, Back, Person { addr: str }, Event { id: i64 } }
+
+pub struct Hit { pub area: Rect, pub action: Action }
+
+pub struct App {
+    pub limits: Limits,
+    pub snapshot: Snapshot,
+    pub error: Option<str> = .None,
+    /// The epic whose tree is open; `None`: MESH.
+    pub epic: Option<EpicKey> = .None,
+    /// The epic under the cursor in MESH.
+    pub cursor: Option<EpicKey> = .None,
+    pub person: Option<str> = .None,
+    pub event: Option<i64> = .None,
+    /// The top event of the log; `None`: follow the new ones.
+    pub log_top: Option<i64> = .None,
+    pub pulses: Vec<Pulse> = [],
+    /// When a node of the tree began to grow.
+    pub born: Map<str, i64>,
+    /// Where one can click; later ones are above.
+    pub hits: Vec<Hit> = [],
+    pub log_area: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    /// The last event of the previous snapshot.
+    pub seen: Option<i64> = .None,
+    pub quit: bool = false,
+}
+
+pub fn App.new(limits: Limits) -> App { App { limits, snapshot: Snapshot {}, born: Map.new() } }
+
+pub fn App.update(mut a: App, move snapshot: Snapshot, now: i64) {
+    // The first snapshot is the past: no pulses for it.
+    if a.seen is .Some(seen) {
+        for e in snapshot.events {
+            if e.id <= seen { continue }
+            for d in e.deliveries {
+                a.pulses.push(Pulse { from: e.from.clone(), to: d.recipient.clone(), lane: e.reply_to ?? e.id, tone: event_tone(e), start: now })
+            }
+        }
+    }
+    let n = snapshot.events.len()
+    a.seen = .Some(if n == 0 { 0 } else { snapshot.events[n - 1].id })
+    a.snapshot = snapshot
+    a.error = .None
+    let found = epics(a.snapshot)
+    let kept = if a.cursor is .Some(key) { found.contains(key) } else { false }
+    if !kept { a.cursor = found.get_cloned(0) }
+}
+
+pub fn App.is_animating(a: App, now: i64) -> bool {
+    if !a.pulses.is_empty() { return true }
+    for start in a.born.values_view() { if now < start + GROW_MS { return true } }
+    false
+}
+
+priv fn App.shows(a: App, e: Event) -> bool {
+    let .Some(person) = a.person else { return true }
+    if a.event == .Some(e.id) || e.from == person { return true }
+    for d in e.deliveries { if d.recipient == person { return true } }
+    false
+}
+
+/// The picked event when only the tree still has it: a topic may be older than the log.
+priv fn App.picked_old(a: App) -> Option<Event> {
+    let .Some(id) = a.event else { return .None }
+    let .Some(tree) = a.snapshot.tree else { return .None }
+    for e in a.snapshot.events { if e.id == id { return .None } }
+    for t in tree.topics { if t.event.id == id { return .Some(t.event.clone()) } }
+    for e in tree.answers { if e.id == id { return .Some(e.clone()) } }
+    for e in tree.links { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+/// Up to `limit` events of the log from `top` down (`None`: from the newest), newest first, for
+/// the picked participant.
+pub fn App.log(a: App, top: Option<i64>, limit: u64) -> Vec<Event> {
+    let all: Vec<Event> = []
+    let ceiling = top ?? 0x7fff_ffff_ffff_ffff
+    let old = a.picked_old()
+    let i = a.snapshot.events.len()
+    while i > 0 && all.len() < limit {
+        i -= 1
+        let e = a.snapshot.events[i]
+        if old is .Some(o) && o.id > e.id {
+            if o.id <= ceiling { all.push(o.clone()) }
+            old = .None
+        }
+        if e.id <= ceiling && a.shows(e) { all.push(e.clone()) }
+    }
+    if old is .Some(o) && i == 0 && o.id <= ceiling { all.push(o.clone()) }
+    all
+}
+
+priv fn App.scroll(mut a: App, step: i64) {
+    let ids = a.log(.None, 0xffff_ffff).map({ e => e.id })
+    if ids.is_empty() {
+        a.log_top = .None
+        return
+    }
+    // The event may have left the log: stand on the nearest older one.
+    let place: i64 = 0
+    if a.log_top is .Some(top) {
+        if ids.find_index({ id => id <= top }) is .Some(i) { place = i.to_i64() }
+    }
+    let next = std.num.clamp(place + step, 0, ids.len().to_i64() - 1)
+    a.log_top = if next == 0 { .None } else { .Some(ids[next.to_u64()]) }
+}
+
+priv fn App.open(mut a: App, epic: EpicKey) {
+    a.cursor = .Some(epic.clone())
+    a.epic = .Some(epic.clone())
+    a.born.clear()
+}
+
+priv fn App.step(mut a: App, step: i64) {
+    let found = epics(a.snapshot)
+    if found.is_empty() { return }
+    let current = if a.epic.is_some() { a.epic.clone() } else { a.cursor.clone() }
+    let place: i64 = 0
+    if current is .Some(key) {
+        if found.find_index({ k => k == key }) is .Some(i) { place = i.to_i64() }
+    }
+    let n = found.len().to_i64()
+    let key = found[((place + step + n) % n).to_u64()].clone()
+    if a.epic.is_some() { a.open(key) } else { a.cursor = .Some(key) }
+}
+
+pub fn App.act(mut a: App, action: Action) {
+    match action {
+        .Open { epic } => a.open(epic),
+        .Back => {
+            a.epic = .None
+            a.born.clear()
+        },
+        .Person { addr } => {
+            a.person = if a.person == .Some(addr.clone()) { .None } else { .Some(addr.clone()) }
+            a.log_top = .None
+        },
+        .Event { id } => a.event = if a.event == .Some(id) { .None } else { .Some(id) },
+    }
+}
+
+/// `true`: the screen may have changed.
+pub fn App.input(mut a: App, ev: terminal.Event) -> bool {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return false }
+            a.key(code, mods)
+            true
+        },
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_PRESS && button == 0 {
+                a.click(at(col.to_i64(), row.to_i64()))
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                a.scroll(2)
+            } else if kind == terminal.MOUSE_SCROLL_UP {
+                a.scroll(-2)
+            } else {
+                return false
+            }
+            true
+        },
+        .Resize { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn App.key(mut a: App, code: u32, mods: u8) {
+    if code == 'q' || (code == 'c' && (mods & terminal.MOD_CTRL) != 0) {
+        a.quit = true
+    } else if code == terminal.KEY_LEFT || code == 'h' {
+        a.step(-1)
+    } else if code == terminal.KEY_RIGHT || code == 'l' || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) == 0) {
+        a.step(1)
+    } else if code == terminal.KEY_ENTER {
+        let key = a.cursor.clone()
+        if a.epic.is_none() && key is .Some(k) { a.open(k) }
+    } else if code == terminal.KEY_ESCAPE && (a.event.is_some() || a.person.is_some()) {
+        a.event = .None
+        a.person = .None
+        a.log_top = .None
+    } else if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE {
+        a.act(.Back)
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        a.scroll(1)
+    } else if code == terminal.KEY_UP || code == 'k' {
+        a.scroll(-1)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        a.scroll(10)
+    } else if code == terminal.KEY_PAGE_UP {
+        a.scroll(-10)
+    } else if code == terminal.KEY_HOME {
+        a.log_top = .None
+    }
+}
+
+pub fn App.click(mut a: App, c: Cell) {
+    let found: Option<Action> = .None
+    for h in a.hits { if h.area.contains(c) { found = .Some(h.action.clone()) } }
+    let .Some(action) = found else { return }
+    // An event picked outside the log: the log shows it first.
+    if action is .Event { id } && !a.log_area.contains(c) && a.event != .Some(id) { a.log_top = .Some(id) }
+    a.act(action)
+}

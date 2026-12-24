@@ -1,0 +1,86 @@
+namespace scope
+
+// `relay-scope-tui`: the situation room of the `relayd` bus in a terminal. It only watches.
+
+const POLL_NS: u64 = 500_000_000
+const FRAME_NS: u64 = 33_000_000
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Until the user quits or the terminal goes away.
+priv fn watch(mut h: terminal.Host, mut a: App, mut r: Reader) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
+    let input: [u8; 4096] = [0; 4096]
+    let read_at: u64 = 0
+    let second: i64 = 0
+    let frames: u64 = 0
+    let dirty = true
+    while !a.quit {
+        let now = now_ms()
+        if h.now() >= read_at {
+            // After an error a whole snapshot is needed even if the database has not changed.
+            match move try r.poll(a.error.is_some(), a.epic) {
+                .Ok(.Some(s)) => {
+                    a.update(move s, now)
+                    dirty = true
+                },
+                .Ok(.None) => {},
+                .Err(e) => {
+                    if a.error != .Some(e.message.clone()) { dirty = true }
+                    a.error = .Some(e.message)
+                },
+            }
+            read_at = h.now() + POLL_NS
+        }
+        // The clock and the ages go once a second, motion only while there is some.
+        let bytes: u64 = 0
+        if dirty || u.dirty || a.is_animating(now) || now / 1000 != second {
+            terminal.clear(mut u.grid)
+            draw(mut u.grid, mut a, now)
+            frames += 1
+            bytes = u.present(frames)
+            second = now / 1000
+            dirty = false
+        }
+        if !h.show(mut u, bytes) { return }
+        let due = if a.is_animating(now) { std.num.min(h.now() + FRAME_NS, read_at) } else { read_at }
+        let got = h.read(u.wait_deadline(due), mut input)
+        if got < 0 { return }
+        u.keys_from_host(h)
+        let before = a.epic.clone()
+        loop {
+            let ev = u.read_event(input[0..got.to_u64()])
+            if ev is .None { break }
+            if a.input(ev) { dirty = true }
+        }
+        if a.epic != before { read_at = 0 }
+    }
+}
+
+priv fn run() needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } fails { BadConfig } {
+    // Settings first: on the screen of the application an error would not be seen.
+    let r = Reader.new(db_path()?)
+    let a = App.new(limits_from_env()?)
+    let h = terminal.Host.open()
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        fail BadConfig { message: "нужен терминал" }
+    }
+    watch(mut h, mut a, mut r)
+    let _ = terminal.Host.close(move h)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        try {
+            run()?
+            0
+        } catch {
+            BadConfig { message } => {
+                std.sys.Stdio.eprintln("relay-scope-tui: $message")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,293 @@
+namespace scope
+
+// Reads `relay.db` past the daemon: read-only, short transactions.
+
+/// `PRAGMA user_version` the queries are written for.
+const SCHEMA: i64 = 2
+/// Events in the log.
+const EVENTS: i64 = 200
+/// Topics on a branch of the tree; the rest is a number.
+const TOPICS: i64 = 4
+/// A file changed this recently may change again within the same tick of its clock.
+const FRESH_NS: i64 = 100_000_000
+const BUSY_TRIES: u64 = 25
+const BUSY_NAP_MS: i64 = 10
+
+pub struct Board { pub id: i64, pub title: str }
+
+pub struct Participant {
+    pub addr: str,
+    pub role: str,
+    pub board: i64,
+    pub epic: Option<str>,
+    pub last_seen: i64 = 0,
+    /// Since when the daemon takes the participant for absent.
+    pub absent_since: Option<i64> = .None,
+    pub inbox_new: i64 = 0,
+    pub inbox_taken: i64 = 0,
+    /// Decisions the participant has not closed yet.
+    pub decisions: i64 = 0,
+    pub left: bool = false,
+}
+
+/// A `blocking` event without an answer.
+pub struct Blocking {
+    pub id: i64,
+    pub created_at: i64,
+    pub from: str,
+    pub to: str,
+    pub subject: str,
+    /// Put off with `hold` by everyone who has not closed it.
+    pub held: bool,
+}
+
+pub struct Delivery {
+    pub recipient: str,
+    pub state: str,
+    /// Put off with `hold`: waits for the user, the state stays `taken`.
+    pub held: bool,
+}
+
+pub struct Event {
+    pub id: i64,
+    pub created_at: i64,
+    pub from: str,
+    /// Named recipients joined with `, `; `None`: the channel chose them.
+    pub to: Option<str>,
+    pub kind: str,
+    pub subject: str,
+    pub body: str,
+    pub reference: Option<str>,
+    pub reply_to: Option<i64>,
+    pub blocking: bool,
+    pub deliveries: Vec<Delivery>,
+}
+
+@derive(Eq)
+pub struct EpicKey { pub board: i64, pub epic: str }
+
+/// A question, an assessment or a report on the branch of a participant.
+pub struct Topic {
+    pub event: Event,
+    /// Whose branch: an agent or a train, even when the orchestrator asked. A question to several
+    /// is a topic on the branch of each: the event repeats.
+    pub owner: str,
+    /// Topics on the branch in all.
+    pub total: i64,
+}
+
+pub struct Tree {
+    pub key: EpicKey,
+    /// Together with those who left.
+    pub people: Vec<Participant>,
+    pub topics: Vec<Topic>,
+    pub answers: Vec<Event>,
+    /// Open messages from agent to agent.
+    pub links: Vec<Event>,
+}
+
+pub struct Snapshot {
+    pub boards: Vec<Board> = [],
+    pub participants: Vec<Participant> = [],
+    pub blocking: Vec<Blocking> = [],
+    /// The latest ones and every open `blocking`, oldest first.
+    pub events: Vec<Event> = [],
+    pub tree: Option<Tree> = .None,
+}
+
+pub struct NoSignal { pub message: str }
+
+/// The database files as the last read found them. bsqlite has no `PRAGMA data_version`.
+@derive(Copy, Eq)
+priv struct Stamp { dev: u64, inode: u64, len: u64, at: i64, wal_len: u64 = 0, wal_at: i64 = 0 }
+
+pub struct Reader {
+    path: str,
+    seen: Option<Stamp> = .None,
+    /// The files were still when `seen` was taken: the same stamp means the same content.
+    settled: bool = false,
+    epic: Option<EpicKey> = .None,
+}
+
+pub fn Reader.new(path: str) -> Reader { Reader { path: path.clone() } }
+
+priv fn stamp(path: str) -> Stamp needs { std.sys.Fs } fails { NoSignal } {
+    let file = match try std.sys.Fs.stat(path) { .Ok(f) => f, .Err(_) => fail NoSignal { message: "нет базы $path" } }
+    let s = Stamp { dev: file.dev, inode: file.inode, len: file.len, at: file.modified.ns }
+    match try std.sys.Fs.stat("$path-wal") {
+        .Ok(wal) => Stamp { wal_len: wal.len, wal_at: wal.modified.ns, ..s },
+        .Err(_) => s,
+    }
+}
+
+/// `None`: the database has not changed since the last read. `force` reads anyway.
+pub fn Reader.poll(mut r: Reader, force: bool, epic: Option<EpicKey>) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Clock } fails { NoSignal } {
+    // Before the read: a write in between costs an extra snapshot, not a lost one.
+    let now = std.sys.Clock.wall().ns
+    let found = stamp(r.path)?
+    if !force && r.settled && r.seen == .Some(found) && r.epic == epic { return .None }
+    r.seen = .None
+    let s = read_file(r.path, epic)?
+    r.seen = .Some(found)
+    r.settled = now - std.num.max(found.at, found.wal_at) > FRESH_NS
+    r.epic = epic.clone()
+    .Some(move s)
+}
+
+priv fn read_file(path: str, epic: Option<EpicKey>) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { NoSignal } {
+    let tries: u64 = 0
+    loop {
+        match move try read_once(path, epic) {
+            .Ok(s) => return s,
+            .Err(e) => {
+                if !(e is .Busy) || tries >= BUSY_TRIES { fail NoSignal { message: e.text(path) } }
+            },
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(BUSY_NAP_MS))
+    }
+}
+
+priv enum Broken { Busy, Sql { why: str }, Schema { found: i64 } }
+
+priv fn Broken.text(e: Broken, path: str) -> str {
+    match e {
+        .Busy => "$path: база занята",
+        .Sql { why } => "$path: $why",
+        .Schema { found } => "схема базы $found, relay-scope понимает $SCHEMA",
+    }
+}
+
+priv fn broken(e: bsqlite.Error) -> Broken { if e is .Busy { .Busy } else { .Sql { why: "$e" } } }
+
+priv fn read_once(path: str, epic: Option<EpicKey>) -> Snapshot needs { std.sys.Fs } fails { Broken } {
+    let db: bsqlite.Database = match move try bsqlite.Database.open(path) {
+        .Ok(opened) => opened,
+        .Err(e) => fail broken(e),
+    }
+    defer bsqlite.Database.close(move db)
+    // One state of the database for every query of the snapshot.
+    try { let _ = db.exec("BEGIN")? } catch { e => fail broken(e) }
+    defer { let _ = try db.exec("ROLLBACK") }
+    let found = int(all(mut db, "PRAGMA user_version", [])?, 0, 0)
+    if found != SCHEMA { fail .Schema { found } }
+    snapshot(mut db, epic)?
+}
+
+priv fn num(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn all(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Fs } fails { Broken } {
+    try { db.query_params(sql, params.view_of())? } catch { e => fail broken(e) }
+}
+
+priv fn opt_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    v.as_str()
+}
+
+priv fn opt_int(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    v.as_i64()
+}
+
+priv fn text(rs: bsqlite.RowSet, row: u64, col: u64) -> str { opt_text(rs, row, col) ?? "" }
+priv fn int(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 { opt_int(rs, row, col) ?? 0 }
+priv fn flag(rs: bsqlite.RowSet, row: u64, col: u64) -> bool { int(rs, row, col) != 0 }
+
+priv fn participants(mut db: bsqlite.Database, filter: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Participant> needs { std.sys.Fs } fails { Broken } {
+    let rs = all(mut db, "SELECT p.addr, p.role, p.board, p.epic, p.last_seen, p.absent_since,
+           (SELECT count(*) FROM deliveries d WHERE d.recipient = p.addr AND d.state = 'new'),
+           (SELECT count(*) FROM deliveries d WHERE d.recipient = p.addr AND d.state = 'taken'),
+           (SELECT count(*) FROM deliveries d JOIN events e ON e.id = d.event_id
+            WHERE d.recipient = p.addr AND d.state IN ('new', 'taken') AND e.kind = 'decision'),
+           p.state = 'left'
+         FROM participants p WHERE $filter ORDER BY p.addr", params)?
+    [Participant {
+        addr: text(rs, i, 0), role: text(rs, i, 1), board: int(rs, i, 2), epic: opt_text(rs, i, 3),
+        last_seen: int(rs, i, 4), absent_since: opt_int(rs, i, 5),
+        inbox_new: int(rs, i, 6), inbox_taken: int(rs, i, 7), decisions: int(rs, i, 8), left: flag(rs, i, 9),
+    } for i in 0..rs.len()]
+}
+
+/// Columns for `event_at`; the table `events` goes by the name `e`.
+const EVENT: str = "e.id, e.created_at, e.from_addr, e.to_addr, e.kind, e.subject, e.body, e.ref, e.reply_to, e.blocking"
+const EVENT_COLUMNS: u64 = 10
+const OPEN: str = "EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id = e.id AND d.state IN ('new', 'taken'))"
+
+priv fn event_at(mut db: bsqlite.Database, rs: bsqlite.RowSet, i: u64) -> Event needs { std.sys.Fs } fails { Broken } {
+    let id = int(rs, i, 0)
+    let to = all(mut db, "SELECT recipient, state, state = 'taken' AND held_at IS NOT NULL
+         FROM deliveries WHERE event_id = ?1 ORDER BY recipient", [num(id)])?
+    Event {
+        id, created_at: int(rs, i, 1), from: text(rs, i, 2), to: opt_text(rs, i, 3), kind: text(rs, i, 4),
+        subject: text(rs, i, 5), body: text(rs, i, 6), reference: opt_text(rs, i, 7),
+        reply_to: opt_int(rs, i, 8), blocking: flag(rs, i, 9),
+        deliveries: [Delivery { recipient: text(to, k, 0), state: text(to, k, 1), held: flag(to, k, 2) } for k in 0..to.len()],
+    }
+}
+
+priv fn events(mut db: bsqlite.Database, filter: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Event> needs { std.sys.Fs } fails { Broken } {
+    let rs = all(mut db, "SELECT $EVENT FROM events e WHERE $filter ORDER BY e.id", params)?
+    let out: Vec<Event> = []
+    for i in 0..rs.len() { out.push(event_at(mut db, rs, i)?) }
+    out
+}
+
+priv fn read_tree(mut db: bsqlite.Database, key: EpicKey) -> Tree needs { std.sys.Fs } fails { Broken } {
+    let scope: Vec<bsqlite.OwnedVal> = [num(key.board), txt(key.epic), txt("epic:${key.board}/${key.epic}")]
+    // A train belongs to the board: it is on the tree when it wrote to the channel of the epic.
+    let people = participants(mut db, "p.board = ?1 AND (p.epic = ?2 OR (p.role = 'train' AND EXISTS (
+           SELECT 1 FROM events e WHERE e.from_addr = p.addr AND e.channel = ?3)))", scope)?
+    // Open topics matter more than fresh closed ones: they enter the four first.
+    // Recipients come from deliveries: `to_addr` may name several.
+    let rs = all(mut db, "WITH topic AS (
+           SELECT e.id, e.from_addr, e.to_addr, $OPEN AS open FROM events e
+           WHERE e.board = ?1 AND (e.epic = ?2 OR e.channel = ?3)
+             AND e.kind IN ('question', 'assessment', 'report')
+         ), own AS (
+           SELECT t.id, t.open, d.recipient AS owner
+           FROM topic t JOIN deliveries d ON d.event_id = t.id
+           WHERE t.from_addr LIKE 'orch:%' AND t.to_addr IS NOT NULL
+           UNION ALL
+           SELECT t.id, t.open, t.from_addr FROM topic t
+           WHERE t.from_addr NOT LIKE 'orch:%'
+             AND NOT (t.from_addr LIKE 'agent:%' AND t.to_addr IS NOT NULL AND NOT EXISTS (
+               SELECT 1 FROM deliveries d WHERE d.event_id = t.id AND d.recipient NOT LIKE 'agent:%'))
+         ), ranked AS (
+           SELECT id, owner, count(*) OVER (PARTITION BY owner) AS total,
+             row_number() OVER (PARTITION BY owner ORDER BY open DESC, id DESC) AS place
+           FROM own
+         )
+         SELECT $EVENT, k.owner, k.total FROM ranked k JOIN events e ON e.id = k.id
+         WHERE k.place <= $TOPICS ORDER BY e.id, k.owner", scope)?
+    let topics: Vec<Topic> = []
+    for i in 0..rs.len() {
+        topics.push(Topic { event: event_at(mut db, rs, i)?, owner: text(rs, i, EVENT_COLUMNS), total: int(rs, i, EVENT_COLUMNS + 1) })
+    }
+    // Numbers from the database: safe in the text of a query.
+    let ids = std.text.join(topics.map({ t => "${t.event.id}" }), ",")
+    let answers: Vec<Event> = if topics.is_empty() { [] } else { events(mut db, "e.kind = 'answer' AND e.reply_to IN ($ids)", [])? }
+    let links = events(mut db, "e.board = ?1 AND (e.epic = ?2 OR e.channel = ?3)
+         AND e.from_addr LIKE 'agent:%' AND e.to_addr IS NOT NULL
+         AND EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id = e.id
+           AND d.recipient LIKE 'agent:%' AND d.state IN ('new', 'taken'))", scope)?
+    Tree { key: key.clone(), people, topics, answers, links }
+}
+
+priv fn snapshot(mut db: bsqlite.Database, epic: Option<EpicKey>) -> Snapshot needs { std.sys.Fs } fails { Broken } {
+    let b = all(mut db, "SELECT id, coalesce(title, board_id) FROM boards ORDER BY id", [])?
+    let boards = [Board { id: int(b, i, 0), title: text(b, i, 1) } for i in 0..b.len()]
+    let people = participants(mut db, "p.state = 'joined'", [])?
+    // One row per event, however many recipients hold it.
+    let w = all(mut db, "SELECT e.id, e.created_at, e.from_addr, min(d.recipient), e.subject, min(d.held_at IS NOT NULL)
+         FROM events e JOIN deliveries d ON d.event_id = e.id
+         WHERE e.blocking = 1 AND d.state IN ('new', 'taken')
+         GROUP BY e.id ORDER BY e.created_at", [])?
+    let blocking = [Blocking {
+        id: int(w, i, 0), created_at: int(w, i, 1), from: text(w, i, 2), to: text(w, i, 3), subject: text(w, i, 4), held: flag(w, i, 5),
+    } for i in 0..w.len()]
+    let latest = events(mut db, "e.id IN (SELECT id FROM events ORDER BY id DESC LIMIT $EVENTS) OR (e.blocking = 1 AND $OPEN)", [])?
+    let tree: Option<Tree> = match epic { .Some(key) => .Some(read_tree(mut db, key)?), .None => .None }
+    Snapshot { boards, participants: people, blocking, events: latest, tree }
+}

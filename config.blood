@@ -1,0 +1,31 @@
+namespace scope
+
+// Settings from the environment, the same as for the window of `relay-scope`.
+
+/// Why the program does not start.
+pub struct BadConfig { pub message: str }
+
+/// W of `relayd`: how long a `blocking` event may wait. Only drawn by; the daemon decides.
+@derive(Copy)
+pub struct Limits { pub answer_ms: i64 = 1_800_000 }
+
+priv fn seconds(name: str, fallback: i64) -> i64 needs { std.sys.Env } fails { BadConfig } {
+    let .Some(value) = std.sys.Env.var(name) else { return fallback }
+    let n = std.num.parse_i64(value) ?? 0
+    if n <= 0 || n > 4_294_967_295 { fail BadConfig { message: "$name=$value: нужны секунды больше нуля" } }
+    n
+}
+
+pub fn limits_from_env() -> Limits needs { std.sys.Env } fails { BadConfig } {
+    // T is not drawn by anything here, but a wrong value is an error, as in the window.
+    let _ = seconds("RELAY_SCOPE_ABSENT_AFTER", 1800)?
+    Limits { answer_ms: seconds("RELAY_SCOPE_ANSWER_AFTER", 1800)? * 1000 }
+}
+
+/// `RELAY_DB`, else the default path of `relayd`.
+pub fn db_path() -> str needs { std.sys.Env } fails { BadConfig } {
+    if std.sys.Env.var("RELAY_DB") is .Some(path) { return path.clone() }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(state) { return "$state/relayd/relay.db" }
+    if std.sys.Env.var("HOME") is .Some(home) { return "$home/.local/state/relayd/relay.db" }
+    fail BadConfig { message: "нет HOME и XDG_STATE_HOME: укажи RELAY_DB" }
+}

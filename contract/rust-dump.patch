@@ -1,0 +1,50 @@
+--- a/tui/src/main.rs
++++ b/tui/src/main.rs
+@@ -19,7 +19,47 @@
+ const POLL: Duration = Duration::from_millis(500);
+ const FRAME: Duration = Duration::from_millis(33);
+ 
++fn play(path: &str) {
++    use ratatui::{Terminal, backend::TestBackend, style::{Color, Modifier}};
++    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
++    use scope_core::db::EpicKey; use std::fmt::Write as _;
++    let mut a = App::new(Limits { absent_ms: 1_800_000, answer_ms: 1_800_000 });
++    let mut r = Reader::new("".into()); let (mut w0, mut h0) = (80u16, 24u16); let mut now = 0i64;
++    for row in std::fs::read_to_string(path).unwrap().lines() {
++        let w: Vec<&str> = row.split(' ').collect();
++        let n: i64 = w.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
++        let m: i64 = w.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
++        let mouse = |kind, c: i64, r: i64| Event::Mouse(MouseEvent { kind, column: c as u16, row: r as u16, modifiers: KeyModifiers::NONE });
++        match w[0] {
++            "db" => r = Reader::new(w[1].into()),
++            "size" => (w0, h0) = (n as u16, m as u16),
++            "now" => now = n,
++            "poll" => match r.poll(true, a.epic.clone()) { Ok(Some(s)) => a.update(s, now), Ok(None) => {}, Err(e) => a.error = Some(e) },
++            "open" => a.act(app::Action::Open(EpicKey { board: n, epic: w[2].into() })),
++            "person" => a.act(app::Action::Person(w[1].into())),
++            "event" => a.act(app::Action::Event(n)),
++            "key" => { let k = match w[1] { "left" => KeyCode::Left, "right" => KeyCode::Right, "enter" => KeyCode::Enter, "esc" => KeyCode::Esc, "down" => KeyCode::Down, "up" => KeyCode::Up, "pgdn" => KeyCode::PageDown, "pgup" => KeyCode::PageUp, "home" => KeyCode::Home, x => KeyCode::Char(x.chars().next().unwrap()) }; a.input(&Event::Key(KeyEvent::new(k, KeyModifiers::NONE))) }
++            "wheel" => a.input(&mouse(if n > 0 { MouseEventKind::ScrollDown } else { MouseEventKind::ScrollUp }, 0, 0)),
++            "click" => a.input(&mouse(MouseEventKind::Down(MouseButton::Left), n, m)),
++            "draw" => {
++                let mut t = Terminal::new(TestBackend::new(w0, h0)).unwrap();
++                let f = t.draw(|f| draw::draw(f, &mut a, now)).unwrap();
++                let mut out = format!("FRAME {w0}x{h0} now={now}\n");
++                for y in 0..h0 { for x in 0..w0 {
++                    let c = &f.buffer[(x, y)];
++                    let bits = u8::from(c.modifier.contains(Modifier::BOLD)) + 2 * u8::from(c.modifier.contains(Modifier::DIM)) + 4 * u8::from(c.modifier.contains(Modifier::REVERSED));
++                    let fg = match c.fg { Color::Reset => "-", Color::DarkGray => "8", Color::Red => "1", Color::Green => "2", Color::Yellow => "3", Color::Blue => "4", _ => "?" };
++                    if c.symbol() == " " && bits < 4 { out.push_str(" ;") } else { write!(out, "{}{fg}/{bits};", c.symbol()).unwrap() }
++                } out.push('\n'); }
++                print!("{out}");
++            }
++            _ => panic!("{row}"),
++        }
++    }
++}
++
+ fn main() -> std::process::ExitCode {
++    if let Some(p) = std::env::args().nth(1) { play(&p); return std::process::ExitCode::SUCCESS; }
+     match run() {
+         Ok(()) => std::process::ExitCode::SUCCESS,
+         Err(e) => {

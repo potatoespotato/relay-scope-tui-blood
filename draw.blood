@@ -1,0 +1,681 @@
+namespace scope
+
+// Drawing. Colours come only from the palette of the terminal: named ANSI ones and its own default.
+
+/// A link stays on MESH this long after the last message.
+const LINK_MS: i64 = 300_000
+/// After a pulse arrives, its recipient is lit this long.
+const FLASH_MS: i64 = 350
+const PULSE_TAIL: i64 = 5
+
+const MUTED: terminal.Color = terminal.Color.Ansi { idx: 8 }
+const PLAIN: terminal.Color = terminal.Color.Default
+
+pub fn color(tone: Tone) -> terminal.Color {
+    match tone {
+        .Muted => MUTED,
+        .Blue => terminal.ansi(terminal.ANSI_BLUE),
+        .Green => terminal.ansi(terminal.ANSI_GREEN),
+        .Amber => terminal.ansi(terminal.ANSI_YELLOW),
+        .Red => terminal.ansi(terminal.ANSI_RED),
+    }
+}
+
+// ---------- ink ----------
+
+/// What to change in a cell. Without a colour the cell keeps its own: a title takes the colour of
+/// the frame it stands on.
+@derive(Copy)
+priv struct Ink { fg: Option<terminal.Color> = .None, bits: u16 = 0 }
+
+priv fn ink(c: terminal.Color) -> Ink { Ink { fg: .Some(c) } }
+priv fn tint(tone: Tone) -> Ink { ink(color(tone)) }
+priv fn muted() -> Ink { ink(MUTED) }
+priv fn Ink.bold(i: Ink) -> Ink { Ink { fg: i.fg, bits: i.bits | terminal.ATTR_BOLD.bits } }
+priv fn Ink.dim(i: Ink) -> Ink { Ink { fg: i.fg, bits: i.bits | terminal.ATTR_DIM.bits } }
+priv fn Ink.reversed(i: Ink) -> Ink { Ink { fg: i.fg, bits: i.bits | terminal.ATTR_REVERSE.bits } }
+priv fn Ink.reversed_if(i: Ink, yes: bool) -> Ink { if yes { i.reversed() } else { i } }
+
+priv fn screen_of(g: terminal.Grid) -> Rect { rect(0, 0, g.cols.to_i64(), g.rows.to_i64()) }
+
+priv fn mixed(g: terminal.Grid, c: Cell, i: Ink) -> terminal.Style {
+    let old = terminal.cell_style(g, c.x.to_u64(), c.y.to_u64())
+    terminal.Style { fg: i.fg ?? old.fg, bg: old.bg, attr: terminal.Attr { bits: old.attr.bits | i.bits } }
+}
+
+/// One character `symbol` of one cell.
+priv fn put(mut g: terminal.Grid, c: Cell, symbol: str, i: Ink) {
+    if !screen_of(g).contains(c) { return }
+    let style = mixed(g, c, i)
+    terminal.put_grapheme(mut g, c.x.to_u64(), c.y.to_u64(), symbol, style)
+}
+
+/// Repaints a cell and leaves its character.
+priv fn repaint(mut g: terminal.Grid, c: Cell, i: Ink) {
+    if !screen_of(g).contains(c) { return }
+    let symbol = terminal.cell_text(g, c.x.to_u64(), c.y.to_u64())
+    put(mut g, c, if symbol.is_empty() { " " } else { symbol }, i)
+}
+
+priv struct Span { text: str, ink: Ink = Ink {} }
+
+priv fn span(text: str, i: Ink) -> Span { Span { text: text.clone(), ink: i } }
+
+@derive(Copy, Eq)
+priv enum Align { Left, Center, Right }
+
+priv fn cells(s: str) -> i64 { s.str_width().to_i64() }
+
+priv fn spans_width(line: Vec<Span>) -> i64 {
+    let n: i64 = 0
+    for s in line { n += cells(s.text) }
+    n
+}
+
+/// Control characters would reach the terminal as commands.
+priv fn is_control(cluster: str) -> bool {
+    let b = cluster.byte(0)
+    if b < 32 || b == 127 || (b == 0xc2 && cluster.byte(1) < 0xa0) { return true }
+    false
+}
+
+/// Draws a line in the first row of `area`. What does not fit is cut at the end, for `.Center` on
+/// both sides.
+priv fn write(mut g: terminal.Grid, whole: Rect, line: Vec<Span>, align: Align) {
+    let area = whole.intersection(screen_of(g))
+    if area.is_empty() { return }
+    let total = spans_width(line)
+    let spare = area.w - total
+    let x = area.x
+    let skip: i64 = 0
+    if spare >= 0 {
+        if align == .Center { x += spare / 2 } else if align == .Right { x += spare }
+    } else {
+        if align == .Center { skip = -spare / 2 } else if align == .Right { skip = -spare }
+    }
+    for s in line {
+        let i: u64 = 0
+        while i < s.text.len() {
+            let end = s.text.cluster_at(i).end
+            let cluster = s.text[i..end].clone()
+            i = end
+            if is_control(cluster) { continue }
+            let w = cells(cluster)
+            if w == 0 { continue }
+            if skip > 0 {
+                skip -= w
+                // Half of a wide character is cut: its place stays empty.
+                if skip < 0 {
+                    x -= skip
+                    skip = 0
+                }
+                continue
+            }
+            if x + w > area.right() { return }
+            put(mut g, at(x, area.y), cluster, s.ink)
+            x += w
+        }
+    }
+}
+
+priv fn frame(mut g: terminal.Grid, whole: Rect, i: Ink, thick: bool, title: Vec<Span>, below: Vec<Span>) {
+    let area = whole.intersection(screen_of(g))
+    if area.is_empty() { return }
+    let (right, bottom) = (area.right() - 1, area.bottom() - 1)
+    let across = glyph(LEFT | RIGHT, thick)
+    let down = glyph(UP | DOWN, thick)
+    for y in area.y..bottom + 1 {
+        put(mut g, at(area.x, y), down, i)
+        put(mut g, at(right, y), down, i)
+    }
+    for x in area.x..right + 1 {
+        put(mut g, at(x, area.y), across, i)
+        put(mut g, at(x, bottom), across, i)
+    }
+    // In this order: in a frame one cell wide or high the last corner stays.
+    put(mut g, at(right, bottom), glyph(UP | LEFT, thick), i)
+    put(mut g, at(right, area.y), glyph(DOWN | LEFT, thick), i)
+    put(mut g, at(area.x, bottom), glyph(UP | RIGHT, thick), i)
+    put(mut g, at(area.x, area.y), glyph(DOWN | RIGHT, thick), i)
+    let room = std.num.max(area.w - 2, 0)
+    write(mut g, rect(area.x + 1, area.y, room, 1), title, .Left)
+    write(mut g, rect(area.x + 1, bottom, room, 1), below, .Left)
+}
+
+// ---------- the screen ----------
+
+pub fn draw(mut g: terminal.Grid, mut a: App, now: i64) needs { std.sys.Clock } {
+    a.hits.clear()
+    a.log_area = rect(0, 0, 0, 0)
+    a.pulses.retain({ p => now - p.start < PULSE_MS })
+    let area = screen_of(g)
+    let body = rect(0, 1, area.w, std.num.max(area.h - 1, 0))
+    header(mut g, rect(0, 0, area.w, 1), a, now)
+    if a.error is .Some(error) {
+        write(mut g, middle(body), [span("NO SIGNAL ", tint(.Red).bold()), span(error, Ink {})], .Center)
+        return
+    }
+    if area.w >= 120 {
+        let left = std.num.clamp(area.w / 4, 38, 52)
+        let right = std.num.min(left, 36)
+        draw_log(mut g, rect(0, body.y, left, body.h), mut a)
+        stage(mut g, rect(left, body.y, area.w - left - right, body.h), mut a, now)
+        incident_list(mut g, rect(area.w - right, body.y, right, body.h), mut a, now)
+    } else if area.h >= 24 {
+        let rows = std.num.clamp(incidents(a.snapshot).len().to_i64(), 1, 3) * 2 + 2
+        // The rest is shared 3:2.
+        let high = ((body.h - rows) * 6 + 5) / 10
+        stage(mut g, rect(0, body.y, area.w, high), mut a, now)
+        incident_list(mut g, rect(0, body.y + high, area.w, rows), mut a, now)
+        draw_log(mut g, rect(0, body.y + high + rows, area.w, body.h - high - rows), mut a)
+    } else {
+        stage(mut g, body, mut a, now)
+    }
+}
+
+priv fn middle(area: Rect) -> Rect { rect(area.x, area.y + area.h / 2, area.w, std.num.min(area.h, 1)) }
+
+/// Local time of day.
+priv fn clock(ms: i64) -> str needs { std.sys.Clock } {
+    let t = match try std.time.local(std.time.Timestamp { ns: ms * 1_000_000 }) { .Ok(d) => d.time, .Err(_) => return "" }
+    "${two(t.hour.to_i64())}:${two(t.minute.to_i64())}:${two(t.second.to_i64())}"
+}
+
+priv fn header(mut g: terminal.Grid, area: Rect, a: App, now: i64) needs { std.sys.Clock } {
+    let s = a.snapshot
+    let left: Vec<Span> = []
+    if area.w >= 90 { left.push(span("SITUATION ROOM  ", Ink {}.bold())) }
+    if a.error.is_none() {
+        let l = level(s, a.limits, now)
+        let tone: Tone = if l == 5 { .Green } else if l >= 3 { .Amber } else { .Red }
+        for k in 0u64..5u64 {
+            let n = 5 - k
+            left.push(span(" $n ", (if n >= l { tint(tone) } else { muted() }).reversed_if(n == l)))
+        }
+        left.push(span(" ${level_word(l)}", tint(tone).bold()))
+    }
+
+    let lost: i64 = 0
+    let open: i64 = 0
+    for p in s.participants {
+        open += inbox(p)
+        if p.absent_since.is_some() { lost += 1 }
+    }
+    let tail: Vec<Span> = [
+        span("${clock(now)} ", Ink {}),
+        if a.error.is_none() { span("■ LIVE", tint(.Green)) } else { span("■ LOST", tint(.Red)) },
+    ]
+    let full: Vec<Span> = []
+    counter(mut full, "CONTACTS ", s.participants.len().to_i64(), PLAIN)
+    counter(mut full, "OPEN ", open, color(.Blue))
+    counter(mut full, "BLOCKING ", s.blocking.len().to_i64(), color(.Amber))
+    counter(mut full, "LOST ", lost, color(.Red))
+    for t in tail { full.push(t.clone()) }
+    // Tight: the counters go, then the clock; the level always stays.
+    let room = std.num.max(area.w - spans_width(left) - 1, 0)
+    write(mut g, area, left, .Left)
+    if spans_width(full) <= room { write(mut g, area, full, .Right) }
+    else if spans_width(tail) <= room { write(mut g, area, tail, .Right) }
+}
+
+priv fn counter(mut out: Vec<Span>, name: str, n: i64, alarm: terminal.Color) {
+    out.push(span(name, muted()))
+    out.push(span("$n", if n == 0 { Ink {} } else { ink(alarm).bold() }))
+    out.push(span("  ", Ink {}))
+}
+
+// ---------- log ----------
+
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in s.chars() {
+        if !is_space(c) { word.push(std.text.from_scalar(c)) }
+        else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Rows no wider than `room`; a long word is cut.
+pub fn wrap(text: str, room: i64) -> Vec<str> {
+    let limit = std.num.max(room, 1)
+    let out: Vec<str> = []
+    for source in text.lines() {
+        let row = ""
+        let used: i64 = 0
+        for word in words(source) {
+            if used > 0 && used + 1 + width(word) > room {
+                out.push(row.clone())
+                row = ""
+                used = 0
+            }
+            if used > 0 {
+                row.push(" ")
+                used += 1
+            }
+            let left = width(word)
+            let part = ""
+            let n: i64 = 0
+            for c in word.chars() {
+                if n == limit {
+                    row.push(part)
+                    out.push(row.clone())
+                    row = ""
+                    used = 0
+                    part = ""
+                    left -= n
+                    n = 0
+                }
+                part.push(std.text.from_scalar(c))
+                n += 1
+            }
+            row.push(part)
+            used += left
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn draw_log(mut g: terminal.Grid, area: Rect, mut a: App) needs { std.sys.Clock } {
+    let title: Vec<Span> = [span(" LOG ", Ink {}.reversed())]
+    if a.person is .Some(person) { title.push(span(" ${short(person)} ", Ink {}.bold())) }
+    if a.log_top.is_some() { title.push(span(" Home: к новым ", muted())) }
+    frame(mut g, area, muted(), false, title, [])
+    a.log_area = area
+    let inner = area.inner()
+    let y = inner.y
+    let rule = std.text.repeat("─", inner.w.to_u64())
+    // An event takes at least a row and three more to the next one, which may show only its rule.
+    for e in a.log(a.log_top, (inner.h / 4 + 2).to_u64()) {
+        if y > inner.y {
+            // A gap, a rule, a gap.
+            if y + 1 < inner.bottom() { write(mut g, rect(inner.x, y + 1, inner.w, 1), [span(rule, muted())], .Left) }
+            y = std.num.min(y + 3, inner.bottom())
+        }
+        let start = y
+        for row in log_rows(e, inner.w, a.event == .Some(e.id)) {
+            if y < inner.bottom() {
+                write(mut g, rect(inner.x, y, inner.w, 1), row, .Left)
+                y += 1
+            }
+        }
+        if start == y { break }
+        a.hits.push(Hit { area: rect(inner.x, start, inner.w, y - start), action: .Event { id: e.id } })
+    }
+}
+
+/// `s` with spaces up to `n` characters.
+priv fn padded(s: str, n: i64) -> str { "$s${std.text.repeat(" ", std.num.max(n - width(s), 0).to_u64())}" }
+
+/// Kinds are ASCII words.
+priv fn upper(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push(std.text.from_scalar(if c >= 97 && c <= 122 { c - 32 } else { c })) }
+    out
+}
+
+priv fn log_rows(e: Event, room: i64, picked: bool) -> Vec<Vec<Span>> needs { std.sys.Clock } {
+    let to = addressees(e)
+    // The longest word is shortened: addresses matter more.
+    let kind = if e.kind == "assessment" { "ASSESS" } else { upper(e.kind) }
+    let route = if to.is_empty() { short(e.from) } else { "${short(e.from)}>$to" }
+    let strong = if picked { Ink {}.bold() } else { Ink {} }
+    let head: Vec<Span> = [
+        if is_open(e) { span("■ ", tint(.Amber)) } else { span("· ", muted()) },
+        span(clock(e.created_at), muted()),
+        span(" ${padded(kind, 8)} ", tint(event_tone(e))),
+    ]
+    let subject = span(e.subject.replace("\n", " "), muted())
+    let hold = span(if is_held(e) { "HOLD " } else { "" }, tint(.Amber))
+    let rows: Vec<Vec<Span>> = []
+    if room >= 70 {
+        head.push(span("${padded(route, 24)} ", Ink {}))
+        head.push(hold)
+        head.push(subject)
+        rows.push(bolder(head, strong))
+    } else {
+        head.push(span(route, Ink {}))
+        rows.push(bolder(head, strong))
+        rows.push([span("  ", Ink {}), hold, subject])
+    }
+    if picked {
+        for row in wrap(e.body, std.num.max(room - 4, 0)) { rows.push([span("  │ ", muted()), span(row, Ink {})]) }
+        if e.reference is .Some(link) { rows.push([span("  │ ", muted()), span(link, tint(.Blue))]) }
+    }
+    rows
+}
+
+priv fn bolder(line: Vec<Span>, more: Ink) -> Vec<Span> {
+    line.map({ s => Span { text: s.text.clone(), ink: Ink { fg: s.ink.fg, bits: s.ink.bits | more.bits } } })
+}
+
+// ---------- incidents ----------
+
+priv fn incident_list(mut g: terminal.Grid, area: Rect, mut a: App, now: i64) {
+    let list = incidents(a.snapshot)
+    let worst = PLAIN
+    for i in list { if i.tone == .Red || worst == PLAIN { worst = color(i.tone) } }
+    frame(mut g, area, muted(), false, [span(" INCIDENTS ${list.len()} ", ink(worst).reversed())], [])
+    let inner = area.inner()
+    if list.is_empty() {
+        write(mut g, inner, [span("ALL QUIET. KEEP MONITORING.", muted())], .Left)
+        return
+    }
+    let y = inner.y
+    for i in list {
+        if y >= inner.bottom() { break }
+        let since = age(now - i.since)
+        let row = rect(inner.x, y, inner.w, 1)
+        write(mut g, rect(row.x, y, std.num.max(row.w - cells(since) - 1, 0), 1), [span("▌${i.title}", tint(i.tone))], .Left)
+        write(mut g, row, [span(since, tint(i.tone))], .Right)
+        let height = std.num.min(2, inner.bottom() - y)
+        if height == 2 { write(mut g, rect(row.x, y + 1, row.w, 1), [span("▌", tint(i.tone)), span(i.detail, muted())], .Left) }
+        if i.event is .Some(id) { a.hits.push(Hit { area: rect(row.x, y, row.w, height), action: .Event { id } }) }
+        else if i.person is .Some(addr) { a.hits.push(Hit { area: rect(row.x, y, row.w, height), action: .Person { addr: addr.clone() } }) }
+        y += 2
+    }
+}
+
+// ---------- the middle ----------
+
+priv fn stage(mut g: terminal.Grid, area: Rect, mut a: App, now: i64) {
+    let inner = area.inner()
+    let .Some(key) = a.epic.clone() else {
+        frame(mut g, area, muted(), false, [span(" MESH ", Ink {}.reversed())], [span(" ←→ эпик  Enter дерево  q выход ", muted())])
+        draw_mesh(mut g, inner, mut a, now)
+        return
+    }
+    let found = epics(a.snapshot)
+    let title: Vec<Span> = [span(" ← MESH ", muted()), span(" ${epic_name(a.snapshot, key.board, .Some(key.epic.clone()))} ", Ink {}.reversed())]
+    if found.find_index({ k => k == key }) is .Some(i) { title.push(span(" ${i + 1}/${found.len()} ", muted())) }
+    frame(mut g, area, muted(), false, title, [span(" Esc назад  ←→ эпик  ↑↓ лог  q выход ", muted())])
+    a.hits.push(Hit { area: rect(area.x + 1, area.y, 8, 1).intersection(area), action: .Back })
+    draw_fanout(mut g, inner, mut a, now)
+}
+
+priv fn flight_ms(len: i64) -> i64 { std.num.clamp(len * 22, 350, 1300) }
+
+/// The head of a pulse on a way of `len` cells; `None`: it has arrived.
+priv fn flight(len: i64, age: i64) -> Option<i64> {
+    let duration = flight_ms(len)
+    if age >= duration { return .None }
+    let part = std.num.max(age, 0).to_f64() / duration.to_f64()
+    // It starts and stops smoothly.
+    let eased = part * part * (3.0 - 2.0 * part)
+    .Some(round(eased * std.num.max(len - 1, 0).to_f64()))
+}
+
+/// Draws the pulse `p` over the cells of its way. `true`: it has just arrived.
+priv fn draw_pulse(mut g: terminal.Grid, p: Pulse, way: Vec<Cell>, now: i64) -> bool {
+    let len = way.len().to_i64()
+    let .Some(head) = flight(len, now - p.start) else { return now - p.start < flight_ms(len) + FLASH_MS }
+    for i in std.num.max(head - PULSE_TAIL, 0)..head + 1 {
+        let c = way[i.to_u64()]
+        if !screen_of(g).contains(c) { continue }
+        let i_ink = tint(p.tone).bold()
+        let old = terminal.cell_text(g, c.x.to_u64(), c.y.to_u64())
+        if i == head { put(mut g, c, "●", i_ink) }
+        else if old.is_empty() || old == " " { put(mut g, c, "·", i_ink) }
+        else { repaint(mut g, c, i_ink) }
+    }
+    false
+}
+
+priv fn draw_mesh(mut g: terminal.Grid, area: Rect, mut a: App, now: i64) {
+    let m = mesh(a.snapshot, area)
+    if m.spots.is_empty() {
+        write(mut g, middle(area), [span("NO CONTACTS", muted())], .Center)
+        return
+    }
+    let places: Map<str, Cell> = Map.new()
+    for p in m.spots { places.insert(p.addr.clone(), p.at) }
+    if !m.list { links(mut g, area, a, now, places) }
+    for group in m.groups {
+        let chosen = group.epic.is_some() && group.epic == a.cursor
+        let border = if chosen && group.tone == .Muted { PLAIN } else { color(group.tone) }
+        frame(mut g, group.area, ink(border), chosen, [span(" ${group.name} ", if chosen { Ink {}.bold() } else { Ink {} })], [])
+        if group.epic is .Some(epic) { a.hits.push(Hit { area: group.area, action: .Open { epic: epic.clone() } }) }
+    }
+    let lit: Set<str> = Set.new()
+    if !m.list {
+        for p in a.pulses {
+            let .Some(from) = places.lookup(p.from) else { continue }
+            let .Some(to) = places.lookup(p.to) else { continue }
+            if draw_pulse(mut g, p, line(from, to), now) { let _ = lit.insert(p.to.clone()) }
+        }
+    }
+    for p in m.spots {
+        let symbol = if p.role == "orch" { "◉" } else if p.role == "train" { "■" } else { "●" }
+        put(mut g, p.at, symbol, tint(p.tone).reversed_if(lit.contains(p.addr)))
+        let place = rect(p.text_at.x, p.text_at.y, cells(p.text), 1).intersection(area)
+        write(mut g, place, [span(p.text, Ink {}.reversed_if(a.person == .Some(p.addr.clone())))], .Left)
+        // The orchestrator leads to the tree together with the frame, the others filter the log.
+        if p.role != "orch" { a.hits.push(Hit { area: place.union(rect(p.at.x, p.at.y, 1, 1)), action: .Person { addr: p.addr.clone() } }) }
+    }
+}
+
+priv struct Link { a: str, b: str, peers: bool }
+
+/// Who talked to whom: grey lines, from agent to agent blue ones.
+priv fn links(mut g: terminal.Grid, area: Rect, a: App, now: i64, places: Map<str, Cell>) {
+    let pairs: Vec<Link> = []
+    let known: Set<(str, str)> = Set.new()
+    for e in a.snapshot.events {
+        if now - e.created_at >= LINK_MS { continue }
+        for d in e.deliveries {
+            let ordered = e.from < d.recipient
+            let x = if ordered { e.from.clone() } else { d.recipient.clone() }
+            let y = if ordered { d.recipient.clone() } else { e.from.clone() }
+            if !known.insert((x.clone(), y.clone())) { continue }
+            let peers = x.starts_with("agent:") && y.starts_with("agent:")
+            pairs.push(Link { a: x, b: y, peers })
+        }
+    }
+    // Blue ones last: a shared cell shows the colour of the last line.
+    pairs.sort_by({ p, q =>
+        if p.peers != q.peers { if q.peers { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if p.a != q.a { p.a.cmp(q.a) }
+        else { p.b.cmp(q.b) }
+    })
+    let dots = Dots { area, masks: std.Vec.filled((area.w * area.h).to_u64(), 0u8), colors: std.Vec.filled((area.w * area.h).to_u64(), PLAIN) }
+    for p in pairs {
+        let .Some(from) = places.lookup(p.a) else { continue }
+        let .Some(to) = places.lookup(p.b) else { continue }
+        let mine = a.person == .Some(p.a.clone()) || a.person == .Some(p.b.clone())
+        dots.segment(from, to, if mine { PLAIN } else if p.peers { color(.Blue) } else { MUTED })
+    }
+    for i in 0..dots.masks.len() {
+        if dots.masks[i] == 0 { continue }
+        let c = at(area.x + i.to_i64() % area.w, area.y + i.to_i64() / area.w)
+        put(mut g, c, std.text.from_scalar(terminal.braille_char(dots.masks[i])), ink(dots.colors[i]))
+    }
+}
+
+/// A canvas of braille cells, 2 by 4 dots each, with one colour per cell.
+priv struct Dots { area: Rect, masks: Vec<u8>, colors: Vec<terminal.Color> }
+
+priv fn Dots.dot(mut d: Dots, x: i64, y: i64, c: terminal.Color) {
+    let i = (y / 4 * d.area.w + x / 2).to_u64()
+    if i >= d.masks.len() { return }
+    d.masks[i] = d.masks[i] | (1u8 << (x % 2 + 2 * (y % 4)).to_u8())
+    d.colors[i] = c
+}
+
+/// The middle of cell `n` among `size` cells, as one of `dots` dots.
+priv fn middle_dot(n: i64, size: i64, dots: i64) -> i64 {
+    round((n.to_f64() + 0.5) * (dots - 1).to_f64() / size.to_f64())
+}
+
+/// Bresenham's line between the middles of two cells.
+priv fn Dots.segment(mut d: Dots, from: Cell, to: Cell, c: terminal.Color) {
+    let r = d.area
+    let x1 = middle_dot(from.x - r.x, r.w, r.w * 2)
+    let y1 = middle_dot(from.y - r.y, r.h, r.h * 4)
+    let x2 = middle_dot(to.x - r.x, r.w, r.w * 2)
+    let y2 = middle_dot(to.y - r.y, r.h, r.h * 4)
+    let flat = gap(y1, y2) < gap(x1, x2)
+    // `u` runs along the longer side, upwards; `v` follows.
+    let swap = if flat { x1 > x2 } else { y1 > y2 }
+    let (u1, v1) = if flat { if swap { (x2, y2) } else { (x1, y1) } } else { if swap { (y2, x2) } else { (y1, x1) } }
+    let (u2, v2) = if flat { if swap { (x1, y1) } else { (x2, y2) } } else { if swap { (y1, x1) } else { (y2, x2) } }
+    let du = u2 - u1
+    let dv = gap(v1, v2)
+    let err = 2 * dv - du
+    let v = v1
+    for u in u1..u2 + 1 {
+        if flat { d.dot(u, v, c) } else { d.dot(v, u, c) }
+        if err > 0 {
+            v = if v1 > v2 { v - 1 } else { v + 1 }
+            err -= 2 * du
+        }
+        err += 2 * dv
+    }
+}
+
+// ---------- the tree ----------
+
+/// A cell of the tree that branches go through.
+@derive(Copy)
+priv struct Joint { mask: u8, layer: u8, ink: Ink, heavy: bool, lost: bool }
+
+priv fn node_ink(n: Node) -> Ink { if n.done { tint(n.tone).dim() } else { tint(n.tone) } }
+
+priv fn way_to(nodes: Vec<Node>, n: Node) -> Option<Vec<Cell>> {
+    let .Some(p) = n.parent else { return .None }
+    .Some(branch(nodes[p].at, n.at, n.bus))
+}
+
+/// The way of a pulse over the tree.
+priv fn pulse_way(nodes: Vec<Node>, places: Map<str, u64>, p: Pulse) -> Option<Vec<Cell>> {
+    let .Some(i) = places.lookup(p.from) else { return .None }
+    let .Some(k) = places.lookup(p.to) else { return .None }
+    if i == k { return .None }
+    let from = nodes[i]
+    let to = nodes[k]
+    if from.level == to.level { return .Some(bracket(from.at, to.at, from.bus, p.lane)) }
+    if to.level > 0 { return way_to(nodes, to) }
+    let .Some(way) = way_to(nodes, from) else { return .None }
+    let back = way.clone()
+    back.reverse()
+    .Some(back)
+}
+
+priv fn draw_fanout(mut g: terminal.Grid, area: Rect, mut a: App, now: i64) {
+    let .Some(tree) = a.snapshot.tree else { return }
+    if a.epic != .Some(tree.key.clone()) { return }
+    let nodes = fanout(tree, a.snapshot, area)
+    // Opening: the levels grow in turn. Later a new branch grows at once.
+    let opening = a.born.is_empty()
+    let born: Map<str, i64> = Map.new()
+    for n in nodes {
+        let turn: i64 = if n.level > 1 { (n.level - 1).to_i64() } else { 0 }
+        born.insert(n.id.clone(), a.born.lookup(n.id) ?? now + (if opening { GROW_MS * turn } else { 0 }))
+    }
+    a.born = born
+    let grown: Vec<f64> = []
+    for n in nodes {
+        let part = (now - (a.born.lookup(n.id) ?? now)).to_f64() / GROW_MS.to_f64()
+        grown.push(if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part })
+    }
+
+    // Branches share the trunk and the bus: a shared cell takes the colour of the most important.
+    let joints: Map<Cell, Joint> = Map.new()
+    for k in 0..nodes.len() {
+        let n = nodes[k]
+        let .Some(way) = way_to(nodes, n) else { continue }
+        let layer: u8 = if n.lost { 0 } else if n.done { 1 } else if n.waiting { 3 } else { 2 }
+        let shown = round(grown[k] * way.len().to_f64()).to_u64()
+        for i in 0..shown {
+            let back: u8 = if i > 0 { toward(way[i], way[i - 1]) } else { 0 }
+            let ahead: u8 = if i + 1 < shown { toward(way[i], way[i + 1]) } else { 0 }
+            let j = joints.lookup(way[i]) ?? Joint { mask: 0, layer, ink: node_ink(n), heavy: n.level == 1, lost: true }
+            j.mask = j.mask | back | ahead
+            j.lost = j.lost && n.lost
+            if layer > j.layer {
+                j.layer = layer
+                j.ink = node_ink(n)
+            }
+            joints.insert(way[i], j)
+        }
+    }
+    for c in joints.keys_view() {
+        let .Some(j) = joints.lookup(c) else { continue }
+        let symbol = if j.lost && j.mask >= 1 && j.mask <= 3 { "╏" }
+            else if j.lost && (j.mask == 4 || j.mask == 8 || j.mask == 12) { "╍" }
+            else { glyph(j.mask, j.heavy) }
+        put(mut g, c, symbol, j.ink)
+    }
+
+    let places: Map<str, u64> = Map.new()
+    for k in 0..nodes.len() { if nodes[k].addr is .Some(addr) { places.insert(addr.clone(), k) } }
+    for e in tree.links {
+        for d in e.deliveries {
+            if !is_pending(d) || !d.recipient.starts_with("agent:") { continue }
+            let .Some(i) = places.lookup(e.from) else { continue }
+            let .Some(k) = places.lookup(d.recipient) else { continue }
+            if i == k { continue }
+            // With the nodes at the ends: the outer corners depend on them.
+            let way: Vec<Cell> = [nodes[i].at]
+            for c in bracket(nodes[i].at, nodes[k].at, nodes[i].bus, e.id) { way.push(c) }
+            way.push(nodes[k].at)
+            for w in 1..way.len() - 1 {
+                if joints.contains(way[w]) { continue }
+                let mask = toward(way[w], way[w - 1]) | toward(way[w], way[w + 1])
+                put(mut g, way[w], if mask == 3 { "┆" } else if mask == 12 { "┄" } else { glyph(mask, false) }, tint(.Blue))
+            }
+        }
+    }
+
+    let lit: Set<str> = Set.new()
+    for p in a.pulses {
+        let .Some(way) = pulse_way(nodes, places, p) else { continue }
+        if draw_pulse(mut g, p, way, now) { let _ = lit.insert(p.to.clone()) }
+    }
+
+    // Waiting blinks once a second: that needs no extra frames.
+    let beat = now / 1000 % 2 == 0
+    for k in 0..nodes.len() {
+        let n = nodes[k]
+        if grown[k] < 1.0 { continue }
+        let symbol = if n.level == 0 { "◉" } else if n.level == 3 { "•" } else if n.held { "H" } else if n.waiting && beat { "○" } else { "●" }
+        let flash = if n.addr is .Some(addr) { lit.contains(addr) } else { false }
+        let picked = n.event.is_some() && n.event == a.event
+        put(mut g, n.at, symbol, node_ink(n).reversed_if(flash || picked))
+        let action: Action = match (n.event, n.addr) {
+            (.Some(id), _) => .Event { id },
+            (.None, .Some(addr)) => .Person { addr: addr.clone() },
+            (.None, .None) => continue,
+        }
+        if n.label.is_empty() {
+            // One cell is hard to hit with a mouse: the cell of the line above it helps.
+            a.hits.push(Hit { area: rect(n.at.x, n.at.y - 1, 1, 2), action })
+        } else {
+            let place = node_label(mut g, area, n, a.person == n.addr)
+            a.hits.push(Hit { area: place.union(rect(n.at.x, n.at.y, 1, 1)), action })
+        }
+    }
+}
+
+/// The label: to the right of the orchestrator, under an agent. Returns the place it took.
+priv fn node_label(mut g: terminal.Grid, area: Rect, n: Node, picked: bool) -> Rect {
+    let line: Vec<Span> = [span(n.label, if picked { Ink {}.reversed() } else if n.done { muted() } else { Ink {} })]
+    if n.hidden > 0 { line.push(span(" +${n.hidden}", muted())) }
+    if n.decisions > 0 { line.push(span(" ▪${n.decisions}", tint(.Green))) }
+    // The name stays when not everything fits.
+    while line.len() > 1 && spans_width(line) > n.room { let _ = line.try_pop() }
+    let w = std.num.min(spans_width(line), n.room)
+    let place = if n.level == 0 { rect(n.at.x + 2, n.at.y, w, 1) } else { rect(std.num.max(n.at.x - w / 2, area.x), n.at.y + 1, w, 1) }
+    let seen = place.intersection(area)
+    write(mut g, seen, line, .Left)
+    seen
+}
