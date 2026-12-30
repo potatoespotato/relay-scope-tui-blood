@@ -2,10 +2,11 @@ Package {
     name: "scope"
     version: "0.1.0"
     entry: "scope.main"
-    toolchain: "0.0.22"
+    toolchain: "0.0.27"
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
 }
